@@ -184,12 +184,12 @@ priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
         }
 
         // Exact rollback of target KV/conv state + commit accepted taps to DFlash2 context rings
+        // (no BlCuda.sync needed: draft_block_8 runs in-order on the same CUDA stream!)
         let tc0 = BlCuda.timer_ns()
         spec_rollback_to(st, spos, n_commit)?
         if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 {
             fail LoadError { msg: "commit_dflash_context post-verify failed" }
         }
-        let _ = BlCuda.sync()
         let tc1 = BlCuda.timer_ns()
         commit_ns += (tc1 - tc0)
 

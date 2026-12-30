@@ -29,101 +29,137 @@ __global__ void embed_norm_kernel(const int64_t *tokens, int32_t M,
     }
 }
 
-// ---- 2. Attention-Residual Block Mix + Optional RMSNorm + Tap ----
-// Handles nblocks in 0..5, Q in 1..4, M >= 1.
-// One CTA per token m.
-__global__ void mix_kernel(const uint64_t *blocks_arr, int32_t nblocks,
-                           const float *base, const float *write,
-                           float *partial_out,
-                           const float *queries, int32_t Q,
-                           const float *norm_w,
-                           __nv_bfloat16 *out_bf16, float *out_f32,
-                           __nv_bfloat16 *tap_bf16, int64_t tap_stride,
-                           int32_t M) {
+// ---- 2. Attention-Residual Block Mix + Optional RMSNorm + Tap (Vectorized float4 + Single-Barrier) ----
+// 192 threads (6 warps) x 3 float4 (12 floats) = 2304 exact!
+// Computes sq + all Q query dots in ONE memory pass + ONE __syncthreads() per stack entry.
+__global__ void __launch_bounds__(192)
+mix_kernel(const uint64_t *__restrict__ blocks_arr, int32_t nblocks,
+           const float *__restrict__ base, const float *__restrict__ write,
+           float *__restrict__ partial_out,
+           const float *__restrict__ queries, int32_t Q,
+           const float *__restrict__ norm_w,
+           __nv_bfloat16 *__restrict__ out_bf16, float *__restrict__ out_f32,
+           __nv_bfloat16 *__restrict__ tap_bf16, int64_t tap_stride,
+           int32_t M) {
     int m = blockIdx.x;
     if (m >= M) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;   // 0..5
+    int lane = tid & 31;
     int64_t row_off = (int64_t)m * bl::H;
+    int64_t row_off4 = row_off >> 2;
 
-    // 9 floats per thread covers H=2304 across 256 threads (2304 / 256 = 9 exact!)
-    constexpr int ELEMS = bl::H / 256; // 9
-    float new_v[ELEMS];
+    __shared__ float s_red[2][6][5];
+    int par = 0;
+
+    float4 new_v[3];
     float new_sq = 0.0f;
+    const float4 *base4 = base ? reinterpret_cast<const float4 *>(base) + row_off4 : nullptr;
+    const float4 *write4 = write ? reinterpret_cast<const float4 *>(write) + row_off4 : nullptr;
+    float4 *part4 = partial_out ? reinterpret_cast<float4 *>(partial_out) + row_off4 : nullptr;
+
     #pragma unroll
-    for (int k = 0; k < ELEMS; ++k) {
-        int c = threadIdx.x + k * 256;
-        float v = 0.0f;
-        if (base) v += base[row_off + c];
-        if (write) v += write[row_off + c];
+    for (int k = 0; k < 3; ++k) {
+        int c4 = tid + k * 192;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (base4) {
+            float4 b = base4[c4];
+            v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+        }
+        if (write4) {
+            float4 w = write4[c4];
+            v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
+        }
         new_v[k] = v;
-        new_sq += v * v;
-        if (partial_out) partial_out[row_off + c] = v;
-        if (tap_bf16 && tap_stride > 0) tap_bf16[(int64_t)m * tap_stride + c] = bl::to_bf16(v);
+        new_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, new_sq))));
+        if (part4) part4[c4] = v;
+        if (tap_bf16 && tap_stride > 0) {
+            int c = c4 * 4;
+            int64_t toff = (int64_t)m * tap_stride + c;
+            tap_bf16[toff + 0] = bl::to_bf16(v.x);
+            tap_bf16[toff + 1] = bl::to_bf16(v.y);
+            tap_bf16[toff + 2] = bl::to_bf16(v.z);
+            tap_bf16[toff + 3] = bl::to_bf16(v.w);
+        }
     }
 
     // Fast path: layer 0 (nblocks == 0 && Q == 1 && queries == nullptr) skips softmax mix
     if (nblocks == 0 && queries == nullptr) {
         if (out_f32) {
+            float4 *of4 = reinterpret_cast<float4 *>(out_f32) + row_off4;
             #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) {
-                int c = threadIdx.x + k * 256;
-                out_f32[row_off + c] = new_v[k];
-            }
+            for (int k = 0; k < 3; ++k) of4[tid + k * 192] = new_v[k];
         }
         if (out_bf16) {
-            float total_sq = bl::block_sum<256>(new_sq);
-            float inv_rms = rsqrtf(total_sq * (1.0f / (float)bl::H) + bl::EPS);
+            float wsq = bl::warp_sum(new_sq);
+            if (lane == 0) s_red[0][wid][0] = wsq;
+            __syncthreads();
+            float total_sq = 0.0f;
             #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) {
-                int c = threadIdx.x + k * 256;
-                out_bf16[row_off + c] = bl::to_bf16(new_v[k] * inv_rms * norm_w[c]);
+            for (int w = 0; w < 6; ++w) total_sq += s_red[0][w][0];
+            float inv_rms = rsqrtf(total_sq * (1.0f / (float)bl::H) + bl::EPS);
+            const float4 *nw4 = reinterpret_cast<const float4 *>(norm_w);
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                int c4 = tid + k * 192;
+                float4 nw = __ldg(nw4 + c4);
+                int64_t oo = row_off + c4 * 4;
+                out_bf16[oo + 0] = bl::to_bf16(new_v[k].x * inv_rms * nw.x);
+                out_bf16[oo + 1] = bl::to_bf16(new_v[k].y * inv_rms * nw.y);
+                out_bf16[oo + 2] = bl::to_bf16(new_v[k].z * inv_rms * nw.z);
+                out_bf16[oo + 3] = bl::to_bf16(new_v[k].w * inv_rms * nw.w);
             }
         }
         return;
     }
 
-    // Stack S = [blocks[0..nblocks-1], new], total S_len = nblocks + 1 (<= 6)
     int S_len = nblocks + 1;
     float inv_rms_s[6];
-    float dots[4][6]; // Q <= 4, S_len <= 6
+    float dots[4][6];
+    const float4 *q4_base = reinterpret_cast<const float4 *>(queries);
 
     for (int i = 0; i < S_len; ++i) {
         float sq = 0.0f;
-        if (i < nblocks) {
-            const float *bp = reinterpret_cast<const float *>(static_cast<uintptr_t>(blocks_arr[i])) + row_off;
-            #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) {
-                float v = bp[threadIdx.x + k * 256];
-                sq += v * v;
-            }
-        } else {
-            sq = new_sq;
-        }
-        float total_sq = bl::block_sum<256>(sq);
-        float ir = rsqrtf(total_sq * (1.0f / (float)bl::H) + bl::EPS);
-        inv_rms_s[i] = ir;
+        float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float4 *bp4 = (i < nblocks)
+            ? (reinterpret_cast<const float4 *>(static_cast<uintptr_t>(blocks_arr[i])) + row_off4)
+            : nullptr;
 
-        for (int q = 0; q < Q; ++q) {
-            const float *qp = queries + (int64_t)q * bl::H;
-            float d = 0.0f;
-            if (i < nblocks) {
-                const float *bp = reinterpret_cast<const float *>(static_cast<uintptr_t>(blocks_arr[i])) + row_off;
-                #pragma unroll
-                for (int k = 0; k < ELEMS; ++k) {
-                    int c = threadIdx.x + k * 256;
-                    d += qp[c] * (bp[c] * ir);
-                }
-            } else {
-                #pragma unroll
-                for (int k = 0; k < ELEMS; ++k) {
-                    int c = threadIdx.x + k * 256;
-                    d += qp[c] * (new_v[k] * ir);
-                }
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            int c4 = tid + k * 192;
+            float4 bv = bp4 ? bp4[c4] : new_v[k];
+            if (bp4) sq = fmaf(bv.x, bv.x, fmaf(bv.y, bv.y, fmaf(bv.z, bv.z, fmaf(bv.w, bv.w, sq))));
+            for (int q = 0; q < Q; ++q) {
+                float4 qv = __ldg(q4_base + (int64_t)q * (bl::H / 4) + c4);
+                dq[q] = fmaf(qv.x, bv.x, fmaf(qv.y, bv.y, fmaf(qv.z, bv.z, fmaf(qv.w, bv.w, dq[q]))));
             }
-            dots[q][i] = bl::block_sum<256>(d) * bl::INV_SQRT_H;
         }
+        if (!bp4) sq = new_sq;
+
+        float wsq = bl::warp_sum(sq);
+        float wdq[4];
+        for (int q = 0; q < Q; ++q) wdq[q] = bl::warp_sum(dq[q]);
+        if (lane == 0) {
+            s_red[par][wid][0] = wsq;
+            for (int q = 0; q < Q; ++q) s_red[par][wid][1 + q] = wdq[q];
+        }
+        __syncthreads();
+
+        float tsq = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 6; ++w) tsq += s_red[par][w][0];
+        float ir = rsqrtf(tsq * (1.0f / (float)bl::H) + bl::EPS);
+        inv_rms_s[i] = ir;
+        for (int q = 0; q < Q; ++q) {
+            float td = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 6; ++w) td += s_red[par][w][1 + q];
+            dots[q][i] = td * ir * bl::INV_SQRT_H;
+        }
+        par ^= 1;
     }
 
-    // For each query q: softmax weights a_i, mix_q = sum_i a_i * n_i (normalized values)
     for (int q = 0; q < Q; ++q) {
         float mx = dots[q][0];
         for (int i = 1; i < S_len; ++i) mx = fmaxf(mx, dots[q][i]);
@@ -136,46 +172,73 @@ __global__ void mix_kernel(const uint64_t *blocks_arr, int32_t nblocks,
         float inv_sw = 1.0f / sum_w;
         for (int i = 0; i < S_len; ++i) w[i] *= inv_sw;
 
-        float mix_v[ELEMS];
+        float4 mv[3];
         #pragma unroll
-        for (int k = 0; k < ELEMS; ++k) mix_v[k] = 0.0f;
+        for (int k = 0; k < 3; ++k) mv[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
         for (int i = 0; i < S_len; ++i) {
             float scale = w[i] * inv_rms_s[i];
             if (i < nblocks) {
-                const float *bp = reinterpret_cast<const float *>(static_cast<uintptr_t>(blocks_arr[i])) + row_off;
+                const float4 *bp4 = reinterpret_cast<const float4 *>(static_cast<uintptr_t>(blocks_arr[i])) + row_off4;
                 #pragma unroll
-                for (int k = 0; k < ELEMS; ++k) {
-                    mix_v[k] += scale * bp[threadIdx.x + k * 256];
+                for (int k = 0; k < 3; ++k) {
+                    float4 bv = bp4[tid + k * 192];
+                    mv[k].x = fmaf(scale, bv.x, mv[k].x);
+                    mv[k].y = fmaf(scale, bv.y, mv[k].y);
+                    mv[k].z = fmaf(scale, bv.z, mv[k].z);
+                    mv[k].w = fmaf(scale, bv.w, mv[k].w);
                 }
             } else {
                 #pragma unroll
-                for (int k = 0; k < ELEMS; ++k) {
-                    mix_v[k] += scale * new_v[k];
+                for (int k = 0; k < 3; ++k) {
+                    mv[k].x = fmaf(scale, new_v[k].x, mv[k].x);
+                    mv[k].y = fmaf(scale, new_v[k].y, mv[k].y);
+                    mv[k].z = fmaf(scale, new_v[k].z, mv[k].z);
+                    mv[k].w = fmaf(scale, new_v[k].w, mv[k].w);
                 }
             }
         }
 
         int64_t qm_off = ((int64_t)q * M + m) * bl::H;
         if (out_f32) {
+            float4 *of4 = reinterpret_cast<float4 *>(out_f32) + (qm_off >> 2);
             #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) {
-                out_f32[qm_off + threadIdx.x + k * 256] = mix_v[k];
-            }
+            for (int k = 0; k < 3; ++k) of4[tid + k * 192] = mv[k];
         }
         if (out_bf16) {
             float msq = 0.0f;
             #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) msq += mix_v[k] * mix_v[k];
-            float inv_rms = rsqrtf(bl::block_sum<256>(msq) * (1.0f / (float)bl::H) + bl::EPS);
-            const float *nw = norm_w + (int64_t)q * bl::H;
+            for (int k = 0; k < 3; ++k) {
+                msq = fmaf(mv[k].x, mv[k].x, fmaf(mv[k].y, mv[k].y, fmaf(mv[k].z, mv[k].z, fmaf(mv[k].w, mv[k].w, msq))));
+            }
+            float wmsq = bl::warp_sum(msq);
+            if (lane == 0) s_red[par][wid][0] = wmsq;
+            __syncthreads();
+            float tmsq = 0.0f;
             #pragma unroll
-            for (int k = 0; k < ELEMS; ++k) {
-                int c = threadIdx.x + k * 256;
-                __nv_bfloat16 ob = bl::to_bf16(mix_v[k] * inv_rms * nw[c]);
-                out_bf16[qm_off + c] = ob;
+            for (int wi = 0; wi < 6; ++wi) tmsq += s_red[par][wi][0];
+            par ^= 1;
+            float inv_rms = rsqrtf(tmsq * (1.0f / (float)bl::H) + bl::EPS);
+            const float4 *nw4 = reinterpret_cast<const float4 *>(norm_w + (int64_t)q * bl::H);
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                int c4 = tid + k * 192;
+                float4 nw = __ldg(nw4 + c4);
+                int c = c4 * 4;
+                __nv_bfloat16 b0 = bl::to_bf16(mv[k].x * inv_rms * nw.x);
+                __nv_bfloat16 b1 = bl::to_bf16(mv[k].y * inv_rms * nw.y);
+                __nv_bfloat16 b2 = bl::to_bf16(mv[k].z * inv_rms * nw.z);
+                __nv_bfloat16 b3 = bl::to_bf16(mv[k].w * inv_rms * nw.w);
+                out_bf16[qm_off + c + 0] = b0;
+                out_bf16[qm_off + c + 1] = b1;
+                out_bf16[qm_off + c + 2] = b2;
+                out_bf16[qm_off + c + 3] = b3;
                 if (tap_bf16 && tap_stride < 0 && q == 0) {
-                    tap_bf16[(int64_t)m * (-tap_stride) + c] = ob;
+                    int64_t toff = (int64_t)m * (-tap_stride) + c;
+                    tap_bf16[toff + 0] = b0;
+                    tap_bf16[toff + 1] = b1;
+                    tap_bf16[toff + 2] = b2;
+                    tap_bf16[toff + 3] = b3;
                 }
             }
         }
@@ -230,7 +293,7 @@ __global__ void mg_norm_cat_kernel(const float *__restrict__ h_all, int32_t h_sh
     }
 }
 
-// K2: g_vec[g, m, r] = bf16(w_down[g, r] @ cat[g, m]) — Grid (16, G, M) = up to 48 CTAs!
+// K2: g_vec[g, m, r] = bf16(w_down[g, r] @ cat[g, m]) — Grid (16, G, M) saturates 170 SMs; L2 caches w_down!
 __global__ void mg_down_kernel(const float *__restrict__ cat_all, int32_t G, int32_t M,
                                const __nv_bfloat16 *__restrict__ w_down,
                                float *__restrict__ gvec_out) {
@@ -245,19 +308,22 @@ __global__ void mg_down_kernel(const float *__restrict__ cat_all, int32_t G, int
     const uint4 *wr4 = reinterpret_cast<const uint4 *>(
         w_down + ((int64_t)g * bl::GATE_RANK + r) * (2 * bl::H));
     float acc = 0.0f;
-    // 4608 / 8 = 576 uint4 chunks
     for (int blk = lane; blk < (2 * bl::H) / 8; blk += 32) {
         uint4 wp = __ldg(wr4 + blk);
         const __nv_bfloat16 *wb = reinterpret_cast<const __nv_bfloat16 *>(&wp);
         int c0 = blk * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) acc = fmaf(__bfloat162float(wb[j]), cp[c0 + j], acc);
+        float4 c_lo = *reinterpret_cast<const float4 *>(cp + c0);
+        float4 c_hi = *reinterpret_cast<const float4 *>(cp + c0 + 4);
+        acc = fmaf(__bfloat162float(wb[0]), c_lo.x, fmaf(__bfloat162float(wb[1]), c_lo.y,
+              fmaf(__bfloat162float(wb[2]), c_lo.z, fmaf(__bfloat162float(wb[3]), c_lo.w, acc))));
+        acc = fmaf(__bfloat162float(wb[4]), c_hi.x, fmaf(__bfloat162float(wb[5]), c_hi.y,
+              fmaf(__bfloat162float(wb[6]), c_hi.z, fmaf(__bfloat162float(wb[7]), c_hi.w, acc))));
     }
     acc = bl::warp_sum(acc);
     if (lane == 0) gvec_out[((int64_t)g * M + m) * bl::GATE_RANK + r] = bl::bf16_round(acc);
 }
 
-// K3: gated[g, m, c] = (1 - tanh(w_forget @ g)) * h + tanh(w_gain @ g) * msg — Grid (288, G, M) = up to 864 CTAs!
+// K3: gated[g, m, c] = (1 - tanh(w_forget @ g)) * h + tanh(w_gain @ g) * msg — reads weights ONCE across all M!
 __global__ void mg_apply_kernel(const float *__restrict__ h_all, int32_t h_shared,
                                 const float *__restrict__ msg_all,
                                 const float *__restrict__ gvec_all, int32_t G, int32_t M,
@@ -267,23 +333,25 @@ __global__ void mg_apply_kernel(const float *__restrict__ h_all, int32_t h_share
     int lane = threadIdx.x & 31;
     int c = blockIdx.x * 8 + wid;
     int g = blockIdx.y;
-    int m = blockIdx.z;
     if (c >= bl::H) return;
 
-    const float *gv = gvec_all + ((int64_t)g * M + m) * bl::GATE_RANK;
     const float2 *wfr2 = reinterpret_cast<const float2 *>(w_forget + ((int64_t)g * bl::H + c) * bl::GATE_RANK);
     const float2 *wgr2 = reinterpret_cast<const float2 *>(w_gain   + ((int64_t)g * bl::H + c) * bl::GATE_RANK);
     float2 f2 = __ldg(wfr2 + lane);
     float2 g2 = __ldg(wgr2 + lane);
-    float g_lo = gv[lane * 2 + 0];
-    float g_hi = gv[lane * 2 + 1];
-    float df = bl::warp_sum(fmaf(f2.x, g_lo, f2.y * g_hi));
-    float dg = bl::warp_sum(fmaf(g2.x, g_lo, g2.y * g_hi));
-    if (lane == 0) {
-        const float *hp = h_shared ? (h_all + (int64_t)m * bl::H)
-                                   : (h_all + ((int64_t)g * M + m) * bl::H);
-        const float *mp = msg_all + ((int64_t)g * M + m) * bl::H;
-        gated_out[((int64_t)g * M + m) * bl::H + c] = (1.0f - tanhf(df)) * hp[c] + tanhf(dg) * mp[c];
+
+    for (int m = 0; m < M; ++m) {
+        const float *gv = gvec_all + ((int64_t)g * M + m) * bl::GATE_RANK;
+        float g_lo = gv[lane * 2 + 0];
+        float g_hi = gv[lane * 2 + 1];
+        float df = bl::warp_sum(fmaf(f2.x, g_lo, f2.y * g_hi));
+        float dg = bl::warp_sum(fmaf(g2.x, g_lo, g2.y * g_hi));
+        if (lane == 0) {
+            const float *hp = h_shared ? (h_all + (int64_t)m * bl::H)
+                                       : (h_all + ((int64_t)g * M + m) * bl::H);
+            const float *mp = msg_all + ((int64_t)g * M + m) * bl::H;
+            gated_out[((int64_t)g * M + m) * bl::H + c] = (1.0f - tanhf(df)) * hp[c] + tanhf(dg) * mp[c];
+        }
     }
 }
 
@@ -318,183 +386,210 @@ __global__ void mg_final_norm_kernel(const float *__restrict__ gated_all, int32_
     }
 }
 
-// ---- 4. Multi-Segment Projection GEMV (BF16 or FP8 row-scaled) ----
-// Each warp computes 1 output row across all M tokens (1 <= M <= 8) simultaneously,
-// reading each weight element ONCE and reusing it across all M tokens!
-template <bool IS_FP8, int ROWS_PER_CTA>
-__global__ void proj_gemv_kernel(const __nv_bfloat16 *xin, int32_t M,
-                                 const void *w_data, const float *w_scale, int32_t R,
-                                 const int32_t *seg_info, int32_t num_segs,
-                                 float *out) {
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * ROWS_PER_CTA + wid;
-    if (row >= R) return;
-
-    // Look up input_index for this row
-    int in_idx = 0;
+// ---- 4. Multi-Segment Projection GEMM via Blackwell m16n8k16 Tensor Core MMA (BF16 or FP8) ----
+// 6 warps/CTA (192 threads): each warp covers 384 K cols (3 iterations of 128 cols = 4 lanes x 32 cols)
+// Uses 1-instruction `cvt.rn.bf16x2.e4m3x2` + `ld_stream256` L2 evict-first loads; 0-bit exact M=1..8!
+__device__ __forceinline__ int seg_lookup(const int32_t *seg_info, int32_t num_segs, int row) {
     for (int s = 0; s < num_segs; ++s) {
-        int b = seg_info[s * 3 + 0];
-        int e = seg_info[s * 3 + 1];
-        if (row >= b && row < e) {
-            in_idx = seg_info[s * 3 + 2];
-            break;
+        if (row >= seg_info[s * 3 + 0] && row < seg_info[s * 3 + 1]) return seg_info[s * 3 + 2];
+    }
+    return 0;
+}
+
+template <bool IS_FP8>
+__global__ void __launch_bounds__(6 * 32)
+proj_mma_kernel(const __nv_bfloat16 *__restrict__ xin, int32_t M,
+                const void *__restrict__ w_data, const float *__restrict__ w_scale, int32_t R,
+                const int32_t *__restrict__ seg_info, int32_t num_segs,
+                float *__restrict__ out) {
+    int r0 = blockIdx.x * 16;
+    if (r0 >= R) return;
+    int warp = threadIdx.x >> 5; // 0..5
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;           // 0..7
+    int t = lane & 3;            // 0..3
+
+    int ra = r0 + g;
+    int rb = r0 + 8 + g;
+    int in_a = (r0 < R) ? seg_lookup(seg_info, num_segs, r0) : 0;
+    int in_b = (r0 + 8 < R) ? seg_lookup(seg_info, num_segs, r0 + 8) : in_a;
+
+    uint64_t pol = bl::l2_evict_first();
+    constexpr int ROW_BYTES = IS_FP8 ? bl::H : (bl::H * 2);
+    const uint8_t *wa = static_cast<const uint8_t *>(w_data) + (int64_t)(ra < R ? ra : 0) * ROW_BYTES;
+    const uint8_t *wb = static_cast<const uint8_t *>(w_data) + (int64_t)(rb < R ? rb : 0) * ROW_BYTES;
+
+    auto run_pass = [&](int cur_in, bool use_a, bool use_b, float (&d)[4]) {
+        const __nv_bfloat16 *x_base = xin + (int64_t)cur_in * M * bl::H;
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            int c = (warp * 3 + it) * 4 + t; // 32-col chunk (0..71)
+            uint32_t a[16], b[16];
+            if constexpr (IS_FP8) {
+                uint4 pa0 = use_a ? bl::ld_stream256(wa + c * 32, pol)      : make_uint4(0,0,0,0);
+                uint4 pa1 = use_a ? bl::ld_stream256(wa + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+                uint4 pb0 = use_b ? bl::ld_stream256(wb + c * 32, pol)      : make_uint4(0,0,0,0);
+                uint4 pb1 = use_b ? bl::ld_stream256(wb + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+                uint32_t wa8[8] = {pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
+                uint32_t wb8[8] = {pb0.x, pb0.y, pb0.z, pb0.w, pb1.x, pb1.y, pb1.z, pb1.w};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    a[2*k+0] = bl::e4m3x2_to_bf16x2(wa8[k]);
+                    a[2*k+1] = bl::e4m3x2_to_bf16x2(wa8[k] >> 16);
+                    b[2*k+0] = bl::e4m3x2_to_bf16x2(wb8[k]);
+                    b[2*k+1] = bl::e4m3x2_to_bf16x2(wb8[k] >> 16);
+                }
+            } else {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    uint4 qa = use_a ? bl::ld_stream256(wa + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                    uint4 qb = use_b ? bl::ld_stream256(wb + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                    a[4*v+0] = qa.x; a[4*v+1] = qa.y; a[4*v+2] = qa.z; a[4*v+3] = qa.w;
+                    b[4*v+0] = qb.x; b[4*v+1] = qb.y; b[4*v+2] = qb.z; b[4*v+3] = qb.w;
+                }
+            }
+            uint32_t xv[16];
+            if (g < M) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(x_base + (int64_t)g * bl::H + c * 32);
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    uint4 q = __ldg(xp + v);
+                    xv[4*v+0] = q.x; xv[4*v+1] = q.y; xv[4*v+2] = q.z; xv[4*v+3] = q.w;
+                }
+            } else {
+                #pragma unroll
+                for (int v = 0; v < 16; ++v) xv[v] = 0;
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bl::mma_bf16_m16n8k16(d, a[2*i], b[2*i], a[2*i+1], b[2*i+1], xv[2*i], xv[2*i+1]);
+            }
         }
+    };
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (in_a == in_b) {
+        run_pass(in_a, ra < R, rb < R, d);
+    } else {
+        float da[4] = {0, 0, 0, 0}, db[4] = {0, 0, 0, 0};
+        run_pass(in_a, ra < R, false, da);
+        run_pass(in_b, false, rb < R, db);
+        d[0] = da[0]; d[1] = da[1]; d[2] = db[2]; d[3] = db[3];
     }
 
-    const __nv_bfloat16 *x_base = xin + (int64_t)in_idx * M * bl::H;
-    float acc[8];
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    __shared__ float red[6][16][8];
+    red[warp][g][2 * t + 0]     = d[0];
+    red[warp][g][2 * t + 1]     = d[1];
+    red[warp][g + 8][2 * t + 0] = d[2];
+    red[warp][g + 8][2 * t + 1] = d[3];
+    __syncthreads();
 
-    if constexpr (IS_FP8) {
-        const uint8_t *wr = static_cast<const uint8_t *>(w_data) + (int64_t)row * bl::H;
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(wr);
-        for (int blk = lane; blk < bl::H / 16; blk += 32) {
-            uint4 packed = bl::ldcs_u4(wr4 + blk);
-            uint32_t ws[4] = {packed.x, packed.y, packed.z, packed.w};
-            float2 wf[8];
+    if (threadIdx.x < 128) {
+        int ri = threadIdx.x >> 3; // 0..15
+        int m = threadIdx.x & 7;   // 0..7
+        int row = r0 + ri;
+        if (m < M && row < R) {
+            float s = 0.0f;
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                wf[u * 2 + 0] = bl::fp8x2_to_f32x2(ws[u]);
-                wf[u * 2 + 1] = bl::fp8x2_to_f32x2(ws[u] >> 16);
-            }
-            int c0 = blk * 16;
-            for (int m = 0; m < M; ++m) {
-                const uint4 *xr = reinterpret_cast<const uint4 *>(x_base + (int64_t)m * bl::H + c0);
-                uint4 x0 = __ldg(xr), x1 = __ldg(xr + 1);
-                const __nv_bfloat16 *xb0 = reinterpret_cast<const __nv_bfloat16 *>(&x0);
-                const __nv_bfloat16 *xb1 = reinterpret_cast<const __nv_bfloat16 *>(&x1);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[j].x, __bfloat162float(xb0[j * 2 + 0]),
-                        fmaf(wf[j].y, __bfloat162float(xb0[j * 2 + 1]), s));
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[4 + j].x, __bfloat162float(xb1[j * 2 + 0]),
-                        fmaf(wf[4 + j].y, __bfloat162float(xb1[j * 2 + 1]), s));
-                }
-                acc[m] += s;
-            }
-        }
-        float scale = __ldg(w_scale + row);
-        for (int m = 0; m < M; ++m) {
-            float v = bl::warp_sum(acc[m]) * scale;
-            if (lane == 0) out[(int64_t)m * R + row] = bl::bf16_round(v);
-        }
-    } else {
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(
-            static_cast<const __nv_bfloat16 *>(w_data) + (int64_t)row * bl::H);
-        for (int blk = lane; blk < bl::H / 8; blk += 32) {
-            uint4 wp = bl::ldcs_u4(wr4 + blk);
-            const __nv_bfloat16 *wb = reinterpret_cast<const __nv_bfloat16 *>(&wp);
-            float wf[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(wb[j]);
-            int c0 = blk * 8;
-            for (int m = 0; m < M; ++m) {
-                uint4 xp = __ldg(reinterpret_cast<const uint4 *>(x_base + (int64_t)m * bl::H + c0));
-                const __nv_bfloat16 *xb = reinterpret_cast<const __nv_bfloat16 *>(&xp);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) s = fmaf(wf[j], __bfloat162float(xb[j]), s);
-                acc[m] += s;
-            }
-        }
-        for (int m = 0; m < M; ++m) {
-            float v = bl::warp_sum(acc[m]);
-            if (lane == 0) out[(int64_t)m * R + row] = bl::bf16_round(v);
+            for (int w = 0; w < 6; ++w) s += red[w][ri][m];
+            if constexpr (IS_FP8) s *= __ldg(w_scale + row);
+            out[(int64_t)m * R + row] = bl::bf16_round(s);
         }
     }
 }
 
-// ---- 5. Attention Output Projection (wo: [2304, 3072]) + 4-Tap Depthwise sconv ----
-template <bool IS_FP8, int ROWS_PER_CTA>
-__global__ void proj_conv_kernel(const __nv_bfloat16 *x, int32_t M,
-                                 const void *w_data, const float *w_scale,
-                                 const float *conv_w, float *conv_state,
-                                 int32_t record_hist,
-                                 float *out) {
-    int wid = threadIdx.x >> 5;
+// ---- 5. Attention Output Projection (wo: [2304, 3072]) + 4-Tap Depthwise sconv via Blackwell MMA ----
+// 8 warps/CTA (256 threads): each warp covers 384 K cols (3 iterations of 128 cols) -> 3072 exact!
+template <bool IS_FP8>
+__global__ void __launch_bounds__(8 * 32)
+proj_conv_mma_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M,
+                     const void *__restrict__ w_data, const float *__restrict__ w_scale,
+                     const float *__restrict__ conv_w, float *__restrict__ conv_state,
+                     int32_t record_hist, float *__restrict__ out) {
+    int c0 = blockIdx.x * 16;
+    if (c0 >= bl::H) return;
+    int warp = threadIdx.x >> 5; // 0..7
     int lane = threadIdx.x & 31;
-    int c = blockIdx.x * ROWS_PER_CTA + wid;
-    if (c >= bl::H) return;
+    int g = lane >> 2;
+    int t = lane & 3;
 
-    float acc[8];
+    int ra = c0 + g, rb = c0 + 8 + g;
+    uint64_t pol = bl::l2_evict_first();
+    constexpr int ROW_BYTES = IS_FP8 ? bl::Q_DIM : (bl::Q_DIM * 2);
+    const uint8_t *wa = static_cast<const uint8_t *>(w_data) + (int64_t)ra * ROW_BYTES;
+    const uint8_t *wb = static_cast<const uint8_t *>(w_data) + (int64_t)rb * ROW_BYTES;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
-    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
-
-    if constexpr (IS_FP8) {
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(
-            static_cast<const uint8_t *>(w_data) + (int64_t)c * bl::Q_DIM);
-        for (int blk = lane; blk < bl::Q_DIM / 16; blk += 32) {
-            uint4 packed = bl::ldcs_u4(wr4 + blk);
-            uint32_t ws[4] = {packed.x, packed.y, packed.z, packed.w};
-            float2 wf[8];
+    for (int it = 0; it < 3; ++it) {
+        int col = (warp * 3 + it) * 4 + t; // 32-col chunk (0..95)
+        uint32_t a[16], b[16];
+        if constexpr (IS_FP8) {
+            uint4 pa0 = bl::ld_stream256(wa + col * 32, pol);
+            uint4 pa1 = bl::ld_stream256(wa + col * 32 + 16, pol);
+            uint4 pb0 = bl::ld_stream256(wb + col * 32, pol);
+            uint4 pb1 = bl::ld_stream256(wb + col * 32 + 16, pol);
+            uint32_t wa8[8] = {pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
+            uint32_t wb8[8] = {pb0.x, pb0.y, pb0.z, pb0.w, pb1.x, pb1.y, pb1.z, pb1.w};
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                wf[u * 2 + 0] = bl::fp8x2_to_f32x2(ws[u]);
-                wf[u * 2 + 1] = bl::fp8x2_to_f32x2(ws[u] >> 16);
+            for (int k = 0; k < 8; ++k) {
+                a[2*k+0] = bl::e4m3x2_to_bf16x2(wa8[k]);
+                a[2*k+1] = bl::e4m3x2_to_bf16x2(wa8[k] >> 16);
+                b[2*k+0] = bl::e4m3x2_to_bf16x2(wb8[k]);
+                b[2*k+1] = bl::e4m3x2_to_bf16x2(wb8[k] >> 16);
             }
-            int k0 = blk * 16;
-            for (int m = 0; m < M; ++m) {
-                const uint4 *xr = reinterpret_cast<const uint4 *>(x + (int64_t)m * bl::Q_DIM + k0);
-                uint4 x0 = __ldg(xr), x1 = __ldg(xr + 1);
-                const __nv_bfloat16 *xb0 = reinterpret_cast<const __nv_bfloat16 *>(&x0);
-                const __nv_bfloat16 *xb1 = reinterpret_cast<const __nv_bfloat16 *>(&x1);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[j].x, __bfloat162float(xb0[j * 2 + 0]),
-                        fmaf(wf[j].y, __bfloat162float(xb0[j * 2 + 1]), s));
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[4 + j].x, __bfloat162float(xb1[j * 2 + 0]),
-                        fmaf(wf[4 + j].y, __bfloat162float(xb1[j * 2 + 1]), s));
-                }
-                acc[m] += s;
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 qa = bl::ld_stream256(wa + col * 64 + v * 16, pol);
+                uint4 qb = bl::ld_stream256(wb + col * 64 + v * 16, pol);
+                a[4*v+0] = qa.x; a[4*v+1] = qa.y; a[4*v+2] = qa.z; a[4*v+3] = qa.w;
+                b[4*v+0] = qb.x; b[4*v+1] = qb.y; b[4*v+2] = qb.z; b[4*v+3] = qb.w;
             }
         }
-        float scale = __ldg(w_scale + c);
-        for (int m = 0; m < M; ++m) acc[m] = bl::bf16_round(bl::warp_sum(acc[m]) * scale);
-    } else {
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(
-            static_cast<const __nv_bfloat16 *>(w_data) + (int64_t)c * bl::Q_DIM);
-        for (int blk = lane; blk < bl::Q_DIM / 8; blk += 32) {
-            uint4 wp = bl::ldcs_u4(wr4 + blk);
-            const __nv_bfloat16 *wb = reinterpret_cast<const __nv_bfloat16 *>(&wp);
-            float wf[8];
+        uint32_t xv[16];
+        if (g < M) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)g * bl::Q_DIM + col * 32);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(wb[j]);
-            int k0 = blk * 8;
-            for (int m = 0; m < M; ++m) {
-                uint4 xp = __ldg(reinterpret_cast<const uint4 *>(x + (int64_t)m * bl::Q_DIM + k0));
-                const __nv_bfloat16 *xb = reinterpret_cast<const __nv_bfloat16 *>(&xp);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) s = fmaf(wf[j], __bfloat162float(xb[j]), s);
-                acc[m] += s;
+            for (int v = 0; v < 4; ++v) {
+                uint4 q = __ldg(xp + v);
+                xv[4*v+0] = q.x; xv[4*v+1] = q.y; xv[4*v+2] = q.z; xv[4*v+3] = q.w;
             }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 16; ++v) xv[v] = 0;
         }
-        for (int m = 0; m < M; ++m) acc[m] = bl::bf16_round(bl::warp_sum(acc[m]));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            bl::mma_bf16_m16n8k16(d, a[2*i], b[2*i], a[2*i+1], b[2*i+1], xv[2*i], xv[2*i+1]);
+        }
     }
 
-    if (lane == 0) {
-        // Post-attention 4-tap depthwise causal sconv: ext = [state[0..2], y[0..M-1]]
+    __shared__ float red[8][16][8];
+    red[warp][g][2 * t + 0]     = d[0];
+    red[warp][g][2 * t + 1]     = d[1];
+    red[warp][g + 8][2 * t + 0] = d[2];
+    red[warp][g + 8][2 * t + 1] = d[3];
+    __syncthreads();
+
+    if (threadIdx.x < 16) {
+        int ri = threadIdx.x;
+        int c = c0 + ri;
+        float sc = IS_FP8 ? __ldg(w_scale + c) : 1.0f;
         float ext[11];
         ext[0] = conv_state[0 * bl::H + c];
         ext[1] = conv_state[1 * bl::H + c];
         ext[2] = conv_state[2 * bl::H + c];
-        for (int m = 0; m < M; ++m) ext[3 + m] = acc[m];
-
+        for (int m = 0; m < M; ++m) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) s += red[w][ri][m];
+            ext[3 + m] = bl::bf16_round(s * sc);
+        }
         float cw0 = conv_w[c * 4 + 0];
         float cw1 = conv_w[c * 4 + 1];
         float cw2 = conv_w[c * 4 + 2];
         float cw3 = conv_w[c * 4 + 3];
-
         for (int m = 0; m < M; ++m) {
             float cv = cw0 * ext[m + 0] + cw1 * ext[m + 1] + cw2 * ext[m + 2] + cw3 * ext[m + 3];
             out[(int64_t)m * bl::H + c] = (cv + ext[m + 3]) * bl::INV_SQRT5;
@@ -508,7 +603,7 @@ __global__ void proj_conv_kernel(const __nv_bfloat16 *x, int32_t M,
     }
 }
 
-// ---- 6. MoE Router (128 experts -> top-8 by sigmoid(logits) + bias) — 16-CTA parallel ----
+// ---- 6. MoE Router (128 experts -> top-8 by sigmoid(logits) + bias) — Grid (16, M) saturates 170 SMs! ----
 __global__ void router_dot_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M,
                                   const __nv_bfloat16 *__restrict__ w, const float *__restrict__ bias,
                                   float *__restrict__ sig_out, float *__restrict__ score_out) {
@@ -600,79 +695,91 @@ __global__ void router_topk_kernel(const float *__restrict__ sig_in, const float
     }
 }
 
-// ---- 7. LM Head + Optional Softcap(30.0) ----
-template <bool IS_FP8, bool APPLY_SOFTCAP, int ROWS_PER_CTA>
-__global__ void head_kernel(const __nv_bfloat16 *x, int32_t M,
-                            const void *w_data, const float *w_scale, int32_t vocab,
-                            float *out_logits) {
-    int wid = threadIdx.x >> 5;
+// ---- 7. LM Head + Optional Softcap(30.0) via Blackwell m16n8k16 Tensor Core MMA ----
+// 6 warps/CTA (192 threads): each warp covers 384 cols -> 2304 exact!
+template <bool IS_FP8, bool APPLY_SOFTCAP>
+__global__ void __launch_bounds__(6 * 32)
+head_mma_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M,
+                const void *__restrict__ w_data, const float *__restrict__ w_scale, int32_t vocab,
+                float *__restrict__ out_logits) {
+    int v0 = blockIdx.x * 16;
+    if (v0 >= vocab) return;
+    int warp = threadIdx.x >> 5; // 0..5
     int lane = threadIdx.x & 31;
-    int v = blockIdx.x * ROWS_PER_CTA + wid;
-    if (v >= vocab) return;
+    int g = lane >> 2;
+    int t = lane & 3;
 
-    float acc[8];
+    int ra = v0 + g, rb = v0 + 8 + g;
+    bool va = ra < vocab, vb = rb < vocab;
+    uint64_t pol = bl::l2_evict_first();
+    constexpr int ROW_BYTES = IS_FP8 ? bl::H : (bl::H * 2);
+    const uint8_t *wa = static_cast<const uint8_t *>(w_data) + (int64_t)(va ? ra : 0) * ROW_BYTES;
+    const uint8_t *wb = static_cast<const uint8_t *>(w_data) + (int64_t)(vb ? rb : 0) * ROW_BYTES;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
-    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    for (int it = 0; it < 3; ++it) {
+        int c = (warp * 3 + it) * 4 + t; // 32-col chunk (0..71)
+        uint32_t a[16], b[16];
+        if constexpr (IS_FP8) {
+            uint4 pa0 = va ? bl::ld_stream256(wa + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 pa1 = va ? bl::ld_stream256(wa + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint4 pb0 = vb ? bl::ld_stream256(wb + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 pb1 = vb ? bl::ld_stream256(wb + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint32_t wa8[8] = {pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
+            uint32_t wb8[8] = {pb0.x, pb0.y, pb0.z, pb0.w, pb1.x, pb1.y, pb1.z, pb1.w};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a[2*k+0] = bl::e4m3x2_to_bf16x2(wa8[k]);
+                a[2*k+1] = bl::e4m3x2_to_bf16x2(wa8[k] >> 16);
+                b[2*k+0] = bl::e4m3x2_to_bf16x2(wb8[k]);
+                b[2*k+1] = bl::e4m3x2_to_bf16x2(wb8[k] >> 16);
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 qa = va ? bl::ld_stream256(wa + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                uint4 qb = vb ? bl::ld_stream256(wb + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                a[4*v+0] = qa.x; a[4*v+1] = qa.y; a[4*v+2] = qa.z; a[4*v+3] = qa.w;
+                b[4*v+0] = qb.x; b[4*v+1] = qb.y; b[4*v+2] = qb.z; b[4*v+3] = qb.w;
+            }
+        }
+        uint32_t xv[16];
+        if (g < M) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)g * bl::H + c * 32);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 q = __ldg(xp + v);
+                xv[4*v+0] = q.x; xv[4*v+1] = q.y; xv[4*v+2] = q.z; xv[4*v+3] = q.w;
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 16; ++v) xv[v] = 0;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            bl::mma_bf16_m16n8k16(d, a[2*i], b[2*i], a[2*i+1], b[2*i+1], xv[2*i], xv[2*i+1]);
+        }
+    }
 
-    if constexpr (IS_FP8) {
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(
-            static_cast<const uint8_t *>(w_data) + (int64_t)v * bl::H);
-        for (int blk = lane; blk < bl::H / 16; blk += 32) {
-            uint4 packed = bl::ldcs_u4(wr4 + blk);
-            uint32_t ws[4] = {packed.x, packed.y, packed.z, packed.w};
-            float2 wf[8];
+    __shared__ float red[6][16][8];
+    red[warp][g][2 * t + 0]     = d[0];
+    red[warp][g][2 * t + 1]     = d[1];
+    red[warp][g + 8][2 * t + 0] = d[2];
+    red[warp][g + 8][2 * t + 1] = d[3];
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        int ri = threadIdx.x >> 3;
+        int m = threadIdx.x & 7;
+        int v = v0 + ri;
+        if (m < M && v < vocab) {
+            float s = 0.0f;
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                wf[u * 2 + 0] = bl::fp8x2_to_f32x2(ws[u]);
-                wf[u * 2 + 1] = bl::fp8x2_to_f32x2(ws[u] >> 16);
-            }
-            int c0 = blk * 16;
-            for (int m = 0; m < M; ++m) {
-                const uint4 *xr = reinterpret_cast<const uint4 *>(x + (int64_t)m * bl::H + c0);
-                uint4 x0 = __ldg(xr), x1 = __ldg(xr + 1);
-                const __nv_bfloat16 *xb0 = reinterpret_cast<const __nv_bfloat16 *>(&x0);
-                const __nv_bfloat16 *xb1 = reinterpret_cast<const __nv_bfloat16 *>(&x1);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[j].x, __bfloat162float(xb0[j * 2 + 0]),
-                        fmaf(wf[j].y, __bfloat162float(xb0[j * 2 + 1]), s));
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(wf[4 + j].x, __bfloat162float(xb1[j * 2 + 0]),
-                        fmaf(wf[4 + j].y, __bfloat162float(xb1[j * 2 + 1]), s));
-                }
-                acc[m] += s;
-            }
-        }
-        float scale = __ldg(w_scale + v);
-        for (int m = 0; m < M; ++m) {
-            float dot = bl::bf16_round(bl::warp_sum(acc[m]) * scale);
-            if (lane == 0) out_logits[(int64_t)m * vocab + v] = APPLY_SOFTCAP ? bl::softcapf(dot, bl::LOGIT_SOFTCAP) : dot;
-        }
-    } else {
-        const uint4 *wr4 = reinterpret_cast<const uint4 *>(
-            static_cast<const __nv_bfloat16 *>(w_data) + (int64_t)v * bl::H);
-        for (int blk = lane; blk < bl::H / 8; blk += 32) {
-            uint4 wp = bl::ldcs_u4(wr4 + blk);
-            const __nv_bfloat16 *wb = reinterpret_cast<const __nv_bfloat16 *>(&wp);
-            float wf[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(wb[j]);
-            int c0 = blk * 8;
-            for (int m = 0; m < M; ++m) {
-                uint4 xp = __ldg(reinterpret_cast<const uint4 *>(x + (int64_t)m * bl::H + c0));
-                const __nv_bfloat16 *xb = reinterpret_cast<const __nv_bfloat16 *>(&xp);
-                float s = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) s = fmaf(wf[j], __bfloat162float(xb[j]), s);
-                acc[m] += s;
-            }
-        }
-        for (int m = 0; m < M; ++m) {
-            float dot = bl::bf16_round(bl::warp_sum(acc[m]));
-            if (lane == 0) out_logits[(int64_t)m * vocab + v] = APPLY_SOFTCAP ? bl::softcapf(dot, bl::LOGIT_SOFTCAP) : dot;
+            for (int w = 0; w < 6; ++w) s += red[w][ri][m];
+            if constexpr (IS_FP8) s *= __ldg(w_scale + v);
+            float dot = bl::bf16_round(s);
+            out_logits[(int64_t)m * vocab + v] = APPLY_SOFTCAP ? bl::softcapf(dot, bl::LOGIT_SOFTCAP) : dot;
         }
     }
 }
@@ -735,7 +842,7 @@ int32_t bl_mix(uint64_t blocks_dptr_arr, int32_t nblocks,
                uint64_t tap_bf16, int64_t tap_stride,
                int32_t M) {
     if (M <= 0 || nblocks < 0 || nblocks > 5 || Q < 1 || Q > 4) return -1;
-    mix_kernel<<<M, 256, 0, bl::g_stream>>>(
+    mix_kernel<<<M, 192, 0, bl::g_stream>>>(
         bl::as_t<const uint64_t>(blocks_dptr_arr), nblocks,
         bl::as_t<const float>(base_f32), bl::as_t<const float>(write_f32),
         bl::as_t<float>(partial_out_f32),
@@ -758,7 +865,7 @@ int32_t bl_message_gates(uint64_t h_f32, int32_t h_shared,
         bl::as_t<const float>(h_f32), h_shared, bl::as_t<const float>(msg_f32), G, M, g_mg_cat);
     mg_down_kernel<<<dim3(bl::GATE_RANK / 4, G, M), 128, 0, bl::g_stream>>>(
         g_mg_cat, G, M, bl::as_t<const __nv_bfloat16>(w_down_bf16), g_mg_gvec);
-    mg_apply_kernel<<<dim3(bl::H / 8, G, M), 256, 0, bl::g_stream>>>(
+    mg_apply_kernel<<<dim3(bl::H / 8, G), 256, 0, bl::g_stream>>>(
         bl::as_t<const float>(h_f32), h_shared, bl::as_t<const float>(msg_f32),
         g_mg_gvec, G, M,
         bl::as_t<const float>(w_forget_f32), bl::as_t<const float>(w_gain_f32), g_mg_gated);
@@ -773,16 +880,15 @@ int32_t bl_proj(uint64_t xin_bf16, int32_t M,
                 uint64_t seg_info_i32, int32_t num_segs,
                 uint64_t out_f32) {
     if (M <= 0 || M > 8 || R <= 0) return -1;
-    constexpr int WARPS = 8;
-    int blocks = (R + WARPS - 1) / WARPS;
+    int blocks = (R + 15) / 16;
     if (w_scale_f32 != 0) {
-        proj_gemv_kernel<true, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        proj_mma_kernel<true><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(xin_bf16), M,
             bl::as_ptr(w_data), bl::as_t<const float>(w_scale_f32), R,
             bl::as_t<const int32_t>(seg_info_i32), num_segs,
             bl::as_t<float>(out_f32));
     } else {
-        proj_gemv_kernel<false, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        proj_mma_kernel<false><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(xin_bf16), M,
             bl::as_ptr(w_data), nullptr, R,
             bl::as_t<const int32_t>(seg_info_i32), num_segs,
@@ -796,17 +902,16 @@ int32_t bl_proj_conv(uint64_t x_bf16, int32_t M,
                      uint64_t conv_w_f32, uint64_t conv_state_f32,
                      uint64_t out_f32) {
     if (M <= 0 || M > 8) return -1;
-    constexpr int WARPS = 8;
-    int blocks = (bl::H + WARPS - 1) / WARPS;
+    int blocks = (bl::H + 15) / 16;
     if (w_scale_f32 != 0) {
-        proj_conv_kernel<true, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        proj_conv_mma_kernel<true><<<blocks, 8 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), bl::as_t<const float>(w_scale_f32),
             bl::as_t<const float>(conv_w_f32), bl::as_t<float>(conv_state_f32),
             bl::g_spec_record,
             bl::as_t<float>(out_f32));
     } else {
-        proj_conv_kernel<false, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        proj_conv_mma_kernel<false><<<blocks, 8 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), nullptr,
             bl::as_t<const float>(conv_w_f32), bl::as_t<float>(conv_state_f32),
@@ -837,15 +942,14 @@ int32_t bl_head(uint64_t x_bf16, int32_t M,
                 uint64_t w_data, uint64_t w_scale_f32, int32_t vocab,
                 uint64_t out_logits_f32) {
     if (M <= 0 || M > 8 || vocab <= 0) return -1;
-    constexpr int WARPS = 8;
-    int blocks = (vocab + WARPS - 1) / WARPS;
+    int blocks = (vocab + 15) / 16;
     if (w_scale_f32 != 0) {
-        head_kernel<true, true, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        head_mma_kernel<true, true><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), bl::as_t<const float>(w_scale_f32), vocab,
             bl::as_t<float>(out_logits_f32));
     } else {
-        head_kernel<false, true, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        head_mma_kernel<false, true><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), nullptr, vocab,
             bl::as_t<float>(out_logits_f32));
@@ -857,15 +961,14 @@ int32_t bl_head_raw(uint64_t x_bf16, int32_t M,
                     uint64_t w_data, uint64_t w_scale_f32, int32_t vocab,
                     uint64_t out_logits_f32) {
     if (M <= 0 || M > 8 || vocab <= 0) return -1;
-    constexpr int WARPS = 8;
-    int blocks = (vocab + WARPS - 1) / WARPS;
+    int blocks = (vocab + 15) / 16;
     if (w_scale_f32 != 0) {
-        head_kernel<true, false, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        head_mma_kernel<true, false><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), bl::as_t<const float>(w_scale_f32), vocab,
             bl::as_t<float>(out_logits_f32));
     } else {
-        head_kernel<false, false, WARPS><<<blocks, WARPS * 32, 0, bl::g_stream>>>(
+        head_mma_kernel<false, false><<<blocks, 6 * 32, 0, bl::g_stream>>>(
             bl::as_t<const __nv_bfloat16>(x_bf16), M,
             bl::as_ptr(w_data), nullptr, vocab,
             bl::as_t<float>(out_logits_f32));

@@ -863,6 +863,111 @@ def test_dflash2_kernels(lib, rng):
     for b in [d_v, d_c, d_g, d_pr, d_su, d_an, d_out]: b.free()
 
 
+def test_mma_contracts(lib, rng):
+    print("== Testing Blackwell MMA contracts (straddling 8-seg proj, exact FP8 oracles, M=6 bit-exact, DFlash2 MMA) ==")
+    valid_e4m3 = np.array([b for b in range(256) if (b & 0x7F) != 0x7F], dtype=np.uint8)
+
+    # 1. Real Inkling 8-segment straddling boundaries (6552, 7576, 8600, 8632) + M=6 vs 6xM=1 bit-exact
+    R = 8664
+    rows = [3072, 3072, 384, 24, 1024, 1024, 32, 32]
+    inps = [0, 0, 0, 0, 1, 2, 1, 2]
+    segs = []
+    cur = 0
+    for r, inp in zip(rows, inps):
+        segs.append([cur, cur + r, inp])
+        cur += r
+    segs = np.array(segs, dtype=np.int32)
+    w_bf16 = f32_to_bf16_u16(rng.normal(0, 0.05, (R, H)).astype(np.float32))
+    w_f64 = bf16_u16_to_f64(w_bf16)
+    w_fp8 = rng.choice(valid_e4m3, size=(R, H))
+    w_sc = rng.uniform(0.001, 0.02, size=(R,)).astype(np.float32)
+    w_fp8_f64 = E4M3_LUT[w_fp8] * w_sc.astype(np.float64)[:, None]
+    d_wb = GpuBuf.from_array(lib, w_bf16)
+    d_wf = GpuBuf.from_array(lib, w_fp8)
+    d_sc = GpuBuf.from_array(lib, w_sc)
+    d_seg = GpuBuf.from_array(lib, segs)
+
+    xin6 = f32_to_bf16_u16(rng.normal(0, 0.4, (3, 6, H)).astype(np.float32))
+    xin6_f64 = bf16_u16_to_f64(xin6)
+    for is_fp8, label, wp, sp, wf64 in [
+        (False, "bf16", d_wb.ptr, 0, w_f64),
+        (True,  "fp8",  d_wf.ptr, d_sc.ptr, w_fp8_f64),
+    ]:
+        dx6 = GpuBuf.from_array(lib, xin6)
+        do6 = GpuBuf(lib, 6 * R * 4)
+        assert lib.bl_proj(dx6.ptr, 6, wp, sp, R, d_seg.ptr, 8, do6.ptr) == 0
+        got6 = do6.download_f32((6, R))
+        dx6.free(); do6.free()
+        ref6 = np.zeros((6, R), dtype=np.float64)
+        for b, e, inp in segs:
+            ref6[:, b:e] = bf16_round_f64(xin6_f64[inp] @ wf64[b:e].T)
+        gate_compare(f"proj_8seg_straddle_{label}_M6", ref6.astype(np.float32), got6, atol=4e-2, rtol=2e-2)
+
+        seq = []
+        for m in range(6):
+            dx1 = GpuBuf.from_array(lib, xin6[:, m:m+1, :].copy())
+            do1 = GpuBuf(lib, R * 4)
+            assert lib.bl_proj(dx1.ptr, 1, wp, sp, R, d_seg.ptr, 8, do1.ptr) == 0
+            seq.append(do1.download_f32((1, R)))
+            dx1.free(); do1.free()
+        got1 = np.concatenate(seq, axis=0)
+        assert np.array_equal(got6.view(np.uint32), got1.view(np.uint32)), f"proj_{label} M=6 vs 6xM=1 bit mismatch!"
+        print(f"  PASS [proj_8seg_{label}_M6_vs_6xM1_bit_exact] 0 bit mismatches!")
+    for b in [d_wb, d_wf, d_sc, d_seg]: b.free()
+
+    # 2. Non-16-aligned vocab tail (V=522, 522 % 16 == 10 == 200058 % 16) + exact FP8 oracle + M=6 bit-exact
+    Vt = 522
+    wh_fp8 = rng.choice(valid_e4m3, size=(Vt, H))
+    wh_sc = rng.uniform(0.001, 0.01, size=(Vt,)).astype(np.float32)
+    wh_f64 = E4M3_LUT[wh_fp8] * wh_sc.astype(np.float64)[:, None]
+    xh6 = f32_to_bf16_u16(rng.normal(0, 0.3, (6, H)).astype(np.float32))
+    d_wh = GpuBuf.from_array(lib, wh_fp8); d_whs = GpuBuf.from_array(lib, wh_sc)
+    dx6 = GpuBuf.from_array(lib, xh6); do6 = GpuBuf(lib, 6 * Vt * 4)
+    assert lib.bl_head(dx6.ptr, 6, d_wh.ptr, d_whs.ptr, Vt, do6.ptr) == 0
+    got_h6 = do6.download_f32((6, Vt))
+    ref_h6 = softcap_f64(bf16_round_f64(bf16_u16_to_f64(xh6) @ wh_f64.T), 30.0).astype(np.float32)
+    gate_compare("head_fp8_tail522_exact_M6", ref_h6, got_h6, atol=4e-2, rtol=2e-2)
+    seq_h = []
+    for m in range(6):
+        dx1 = GpuBuf.from_array(lib, xh6[m:m+1].copy()); do1 = GpuBuf(lib, Vt * 4)
+        assert lib.bl_head(dx1.ptr, 1, d_wh.ptr, d_whs.ptr, Vt, do1.ptr) == 0
+        seq_h.append(do1.download_f32((1, Vt)))
+        dx1.free(); do1.free()
+    assert np.array_equal(got_h6.view(np.uint32), np.concatenate(seq_h, axis=0).view(np.uint32))
+    print("  PASS [head_fp8_tail522_M6_vs_6xM1_bit_exact] 0 bit mismatches!")
+    for b in [d_wh, d_whs, dx6, do6]: b.free()
+
+    # 3. DFlash2 MMA kernels: df_linear (BF16+FP8 across K=2304,4096,6912,9216) + df_swiglu_linear
+    for K, N in [(2304, 576), (4096, 2304), (6912, 2304), (9216, 2304)]:
+        w_fp8 = rng.choice(valid_e4m3, size=(N, K))
+        w_sc = rng.uniform(0.001, 0.01, size=(N,)).astype(np.float32)
+        w_f64 = E4M3_LUT[w_fp8] * w_sc.astype(np.float64)[:, None]
+        x8 = f32_to_bf16_u16(rng.normal(0, 0.3, (8, K)).astype(np.float32))
+        d_w = GpuBuf.from_array(lib, w_fp8); d_s = GpuBuf.from_array(lib, w_sc)
+        d_x = GpuBuf.from_array(lib, x8); d_of = GpuBuf(lib, 8 * N * 4)
+        assert lib.bl_df_linear(d_x.ptr, 8, K, d_w.ptr, d_s.ptr, N, 0, d_of.ptr) == 0
+        got = d_of.download_f32((8, N))
+        ref = (bf16_u16_to_f64(x8) @ w_f64.T).astype(np.float32)
+        gate_compare(f"df_linear_fp8_K{K}_N{N}_M8", ref, got, atol=1e-4, rtol=1e-4)
+        for b in [d_w, d_s, d_x, d_of]: b.free()
+
+    K, N = 2304, 6912
+    wg = rng.choice(valid_e4m3, size=(N, K)); wgs = rng.uniform(0.001, 0.01, size=(N,)).astype(np.float32)
+    wu = rng.choice(valid_e4m3, size=(N, K)); wus = rng.uniform(0.001, 0.01, size=(N,)).astype(np.float32)
+    x8 = f32_to_bf16_u16(rng.normal(0, 0.3, (8, K)).astype(np.float32))
+    d_wg = GpuBuf.from_array(lib, wg); d_wgs = GpuBuf.from_array(lib, wgs)
+    d_wu = GpuBuf.from_array(lib, wu); d_wus = GpuBuf.from_array(lib, wus)
+    d_x = GpuBuf.from_array(lib, x8); d_o = GpuBuf(lib, 8 * N * 2)
+    assert lib.bl_df_swiglu_linear(d_x.ptr, 8, K, d_wg.ptr, d_wgs.ptr, d_wu.ptr, d_wus.ptr, N, d_o.ptr) == 0
+    got_sw = bf16_u16_to_f64(d_o.download_u16((8, N))).astype(np.float32)
+    xf = bf16_u16_to_f64(x8)
+    gv = bf16_round_f64(xf @ (E4M3_LUT[wg] * wgs.astype(np.float64)[:, None]).T)
+    uv = bf16_round_f64(xf @ (E4M3_LUT[wu] * wus.astype(np.float64)[:, None]).T)
+    ref_sw = bf16_round_f64(gv * sigmoid_f64(gv) * uv).astype(np.float32)
+    gate_compare("df_swiglu_fp8_M8", ref_sw, got_sw, atol=2e-2, rtol=2e-2)
+    for b in [d_wg, d_wgs, d_wu, d_wus, d_x, d_o]: b.free()
+
+
 def main():
     lib = load_lib()
     assert lib.bl_init(0) == 0, "bl_init failed"
@@ -873,6 +978,7 @@ def main():
     test_moe(lib, rng)
     test_attn(lib, rng)
     test_dflash2_kernels(lib, rng)
+    test_mma_contracts(lib, rng)
     print("\nALL BLOODLING CUDA KERNELS PASSED FP64 + KERNEL_GATE CONTRACT!")
 
 

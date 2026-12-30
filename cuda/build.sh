@@ -11,8 +11,8 @@ if [ ! -x "$NVCC" ]; then
 fi
 
 mkdir -p "$ROOT/cuda/build"
-echo "[bloodling] compiling CUDA 13.4 sm_120a kernels -> cuda/build/libbloodling_cuda.so"
-"$NVCC" -O3 -std=c++20 -arch=sm_120a --shared -Xcompiler -fPIC \
+echo "[bloodling] compiling CUDA 13.4 sm_120a (accelerated) kernels -> cuda/build/libbloodling_cuda.so"
+"$NVCC" -O3 -std=c++20 -gencode arch=compute_120a,code=sm_120a --shared -Xcompiler -fPIC \
   -I"$ROOT/cuda" -I"$CUDA_DIR/include" \
   -L"$CUDA_DIR/lib" -Xlinker "-rpath,$CUDA_DIR/lib" \
   "$ROOT/cuda/bl_mem.cu" \

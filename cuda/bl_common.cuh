@@ -107,6 +107,78 @@ __device__ __forceinline__ uint4 ldcs_u4(const uint4 *p) {
     return v;
 }
 
+// Blackwell sm_120a L2 evict-first streaming loads (256B L2 line, L1 no-allocate)
+__device__ __forceinline__ uint64_t l2_evict_first() {
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+__device__ __forceinline__ uint4 ld_stream256(const void *p, uint64_t pol) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t ld_u16_evict(const void *p, uint64_t pol) {
+    uint16_t v;
+    asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t ld_u8_evict(const void *p, uint64_t pol) {
+    uint16_t v;
+    asm volatile("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+    return static_cast<uint8_t>(v);
+}
+
+// Blackwell sm_120a 1-instruction FP8 E4M3 pair -> BF16x2 (exact!)
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t two_bytes) {
+    uint32_t r;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(two_bytes)));
+    return r;
+}
+
+// Blackwell sm_120a 1-instruction FP4 E2M1 pair -> FP16x2 raw bits
+__device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t byte_val) {
+    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte_val & 0xFFu), __NV_E2M1);
+    uint32_t u;
+    memcpy(&u, &hr, 4);
+    return u;
+}
+
+// Scale packed FP16x2 -> packed BF16x2 (exact for e2m1*e4m3 and e4m3*ue8m0!)
+__device__ __forceinline__ uint32_t f16x2_scale_to_bf16x2(uint32_t h2u, float sc) {
+    __half2 h2;
+    memcpy(&h2, &h2u, 4);
+    float2 f = __half22float2(h2);
+    __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    uint32_t u;
+    memcpy(&u, &b, 4);
+    return u;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_scale_to_bf16x2(uint32_t b2u, float sc) {
+    __nv_bfloat162 b2;
+    memcpy(&b2, &b2u, 4);
+    float2 f = __bfloat1622float2(b2);
+    __nv_bfloat162 out = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    uint32_t u;
+    memcpy(&u, &out, 4);
+    return u;
+}
+
+// Blackwell Tensor Core mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+__device__ __forceinline__ void mma_bf16_m16n8k16(float (&d)[4],
+                                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {

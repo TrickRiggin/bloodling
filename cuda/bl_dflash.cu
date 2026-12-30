@@ -39,7 +39,205 @@ static bool ensure_df_scratch() {
     return true;
 }
 
-// ---- 1. General Batched Linear (M <= 8, K % 16 == 0, BF16 or FP8 row-scaled) ----
+// ---- 1. Batched Linear via Blackwell m16n8k16 Tensor Core MMA (K % 128 == 0, M <= 8, BF16/FP8) ----
+// 8 warps/CTA (256 threads): strided across 128-col chunks so ANY K multiple of 128 (2304, 4096, 6912, 9216) works!
+template <bool IS_FP8>
+__global__ void __launch_bounds__(8 * 32)
+df_linear_mma_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M, int32_t K,
+                     const void *__restrict__ w_data, const float *__restrict__ w_scale,
+                     int32_t N, __nv_bfloat16 *__restrict__ out_bf16,
+                     float *__restrict__ out_f32) {
+    int r0 = blockIdx.x * 16;
+    if (r0 >= N) return;
+    int warp = threadIdx.x >> 5; // 0..7
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    int ra = r0 + g, rb = r0 + 8 + g;
+    bool va = ra < N, vb = rb < N;
+    uint64_t pol = bl::l2_evict_first();
+    int row_bytes = IS_FP8 ? K : (K * 2);
+    const uint8_t *wa = static_cast<const uint8_t *>(w_data) + (int64_t)(va ? ra : 0) * row_bytes;
+    const uint8_t *wb = static_cast<const uint8_t *>(w_data) + (int64_t)(vb ? rb : 0) * row_bytes;
+
+    int num_128 = K / 128;
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int blk128 = warp; blk128 < num_128; blk128 += 8) {
+        int c = blk128 * 4 + t; // 32-col chunk
+        uint32_t a[16], b[16];
+        if constexpr (IS_FP8) {
+            uint4 pa0 = va ? bl::ld_stream256(wa + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 pa1 = va ? bl::ld_stream256(wa + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint4 pb0 = vb ? bl::ld_stream256(wb + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 pb1 = vb ? bl::ld_stream256(wb + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint32_t wa8[8] = {pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
+            uint32_t wb8[8] = {pb0.x, pb0.y, pb0.z, pb0.w, pb1.x, pb1.y, pb1.z, pb1.w};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a[2*k+0] = bl::e4m3x2_to_bf16x2(wa8[k]);
+                a[2*k+1] = bl::e4m3x2_to_bf16x2(wa8[k] >> 16);
+                b[2*k+0] = bl::e4m3x2_to_bf16x2(wb8[k]);
+                b[2*k+1] = bl::e4m3x2_to_bf16x2(wb8[k] >> 16);
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 qa = va ? bl::ld_stream256(wa + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                uint4 qb = vb ? bl::ld_stream256(wb + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                a[4*v+0] = qa.x; a[4*v+1] = qa.y; a[4*v+2] = qa.z; a[4*v+3] = qa.w;
+                b[4*v+0] = qb.x; b[4*v+1] = qb.y; b[4*v+2] = qb.z; b[4*v+3] = qb.w;
+            }
+        }
+        uint32_t xv[16];
+        if (g < M) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)g * K + c * 32);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 q = __ldg(xp + v);
+                xv[4*v+0] = q.x; xv[4*v+1] = q.y; xv[4*v+2] = q.z; xv[4*v+3] = q.w;
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 16; ++v) xv[v] = 0;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            bl::mma_bf16_m16n8k16(d, a[2*i], b[2*i], a[2*i+1], b[2*i+1], xv[2*i], xv[2*i+1]);
+        }
+    }
+
+    __shared__ float red[8][16][8];
+    red[warp][g][2 * t + 0]     = d[0];
+    red[warp][g][2 * t + 1]     = d[1];
+    red[warp][g + 8][2 * t + 0] = d[2];
+    red[warp][g + 8][2 * t + 1] = d[3];
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        int ri = threadIdx.x >> 3;
+        int m = threadIdx.x & 7;
+        int row = r0 + ri;
+        if (m < M && row < N) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) s += red[w][ri][m];
+            if constexpr (IS_FP8) s *= __ldg(w_scale + row);
+            if (out_bf16) out_bf16[(int64_t)m * N + row] = bl::to_bf16(s);
+            if (out_f32)  out_f32[(int64_t)m * N + row] = s;
+        }
+    }
+}
+
+// ---- 2. Fused Gate + Up + SiLU*Mul via Blackwell m16n8k16 Tensor Core MMA ----
+template <bool IS_FP8>
+__global__ void __launch_bounds__(6 * 32)
+df_swiglu_mma_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M, int32_t K,
+                     const void *__restrict__ wg_data, const float *__restrict__ wg_scale,
+                     const void *__restrict__ wu_data, const float *__restrict__ wu_scale,
+                     int32_t N, __nv_bfloat16 *__restrict__ out_bf16) {
+    int r0 = blockIdx.x * 16;
+    if (r0 >= N) return;
+    int warp = threadIdx.x >> 5; // 0..5
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    int ra = r0 + g, rb = r0 + 8 + g;
+    bool va = ra < N, vb = rb < N;
+    uint64_t pol = bl::l2_evict_first();
+    int row_bytes = IS_FP8 ? K : (K * 2);
+    const uint8_t *wga = static_cast<const uint8_t *>(wg_data) + (int64_t)(va ? ra : 0) * row_bytes;
+    const uint8_t *wgb = static_cast<const uint8_t *>(wg_data) + (int64_t)(vb ? rb : 0) * row_bytes;
+    const uint8_t *wua = static_cast<const uint8_t *>(wu_data) + (int64_t)(va ? ra : 0) * row_bytes;
+    const uint8_t *wub = static_cast<const uint8_t *>(wu_data) + (int64_t)(vb ? rb : 0) * row_bytes;
+
+    int num_128 = K / 128;
+    float dg[4] = {0, 0, 0, 0}, du[4] = {0, 0, 0, 0};
+    for (int blk128 = warp; blk128 < num_128; blk128 += 6) {
+        int c = blk128 * 4 + t;
+        uint32_t xv[16];
+        if (g < M) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)g * K + c * 32);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 q = __ldg(xp + v);
+                xv[4*v+0] = q.x; xv[4*v+1] = q.y; xv[4*v+2] = q.z; xv[4*v+3] = q.w;
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 16; ++v) xv[v] = 0;
+        }
+
+        uint32_t ag[16], bg[16], au[16], bu[16];
+        if constexpr (IS_FP8) {
+            uint4 ga0 = va ? bl::ld_stream256(wga + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 ga1 = va ? bl::ld_stream256(wga + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint4 gb0 = vb ? bl::ld_stream256(wgb + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 gb1 = vb ? bl::ld_stream256(wgb + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint4 ua0 = va ? bl::ld_stream256(wua + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 ua1 = va ? bl::ld_stream256(wua + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint4 ub0 = vb ? bl::ld_stream256(wub + c * 32, pol)      : make_uint4(0,0,0,0);
+            uint4 ub1 = vb ? bl::ld_stream256(wub + c * 32 + 16, pol) : make_uint4(0,0,0,0);
+            uint32_t g8a[8] = {ga0.x, ga0.y, ga0.z, ga0.w, ga1.x, ga1.y, ga1.z, ga1.w};
+            uint32_t g8b[8] = {gb0.x, gb0.y, gb0.z, gb0.w, gb1.x, gb1.y, gb1.z, gb1.w};
+            uint32_t u8a[8] = {ua0.x, ua0.y, ua0.z, ua0.w, ua1.x, ua1.y, ua1.z, ua1.w};
+            uint32_t u8b[8] = {ub0.x, ub0.y, ub0.z, ub0.w, ub1.x, ub1.y, ub1.z, ub1.w};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                ag[2*k+0] = bl::e4m3x2_to_bf16x2(g8a[k]); ag[2*k+1] = bl::e4m3x2_to_bf16x2(g8a[k] >> 16);
+                bg[2*k+0] = bl::e4m3x2_to_bf16x2(g8b[k]); bg[2*k+1] = bl::e4m3x2_to_bf16x2(g8b[k] >> 16);
+                au[2*k+0] = bl::e4m3x2_to_bf16x2(u8a[k]); au[2*k+1] = bl::e4m3x2_to_bf16x2(u8a[k] >> 16);
+                bu[2*k+0] = bl::e4m3x2_to_bf16x2(u8b[k]); bu[2*k+1] = bl::e4m3x2_to_bf16x2(u8b[k] >> 16);
+            }
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint4 qga = va ? bl::ld_stream256(wga + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                uint4 qgb = vb ? bl::ld_stream256(wgb + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                uint4 qua = va ? bl::ld_stream256(wua + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                uint4 qub = vb ? bl::ld_stream256(wub + c * 64 + v * 16, pol) : make_uint4(0,0,0,0);
+                ag[4*v+0] = qga.x; ag[4*v+1] = qga.y; ag[4*v+2] = qga.z; ag[4*v+3] = qga.w;
+                bg[4*v+0] = qgb.x; bg[4*v+1] = qgb.y; bg[4*v+2] = qgb.z; bg[4*v+3] = qgb.w;
+                au[4*v+0] = qua.x; au[4*v+1] = qua.y; au[4*v+2] = qua.z; au[4*v+3] = qua.w;
+                bu[4*v+0] = qub.x; bu[4*v+1] = qub.y; bu[4*v+2] = qub.z; bu[4*v+3] = qub.w;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            bl::mma_bf16_m16n8k16(dg, ag[2*i], bg[2*i], ag[2*i+1], bg[2*i+1], xv[2*i], xv[2*i+1]);
+            bl::mma_bf16_m16n8k16(du, au[2*i], bu[2*i], au[2*i+1], bu[2*i+1], xv[2*i], xv[2*i+1]);
+        }
+    }
+
+    __shared__ float red_g[6][16][8];
+    __shared__ float red_u[6][16][8];
+    red_g[warp][g][2*t+0] = dg[0]; red_g[warp][g][2*t+1] = dg[1];
+    red_g[warp][g+8][2*t+0] = dg[2]; red_g[warp][g+8][2*t+1] = dg[3];
+    red_u[warp][g][2*t+0] = du[0]; red_u[warp][g][2*t+1] = du[1];
+    red_u[warp][g+8][2*t+0] = du[2]; red_u[warp][g+8][2*t+1] = du[3];
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        int ri = threadIdx.x >> 3;
+        int m = threadIdx.x & 7;
+        int row = r0 + ri;
+        if (m < M && row < N) {
+            float sg = 0.0f, su = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 6; ++w) { sg += red_g[w][ri][m]; su += red_u[w][ri][m]; }
+            if constexpr (IS_FP8) {
+                sg *= __ldg(wg_scale + row);
+                su *= __ldg(wu_scale + row);
+            }
+            float gv = bl::bf16_round(sg);
+            float uv = bl::bf16_round(su);
+            out_bf16[(int64_t)m * N + row] = bl::to_bf16((gv * bl::sigmoidf_exact(gv)) * uv);
+        }
+    }
+}
+
+// Fallback scalar GEMV for any K not divisible by 128
 template <bool IS_FP8>
 __global__ void df_linear_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M, int32_t K,
                                  const void *__restrict__ w_data, const float *__restrict__ w_scale,
@@ -779,6 +977,21 @@ int32_t bl_df_linear(uint64_t x_bf16, int32_t M, int32_t K,
                      uint64_t w_data, uint64_t w_scale_f32, int32_t N,
                      uint64_t out_bf16, uint64_t out_f32) {
     if (M <= 0 || M > 8 || K <= 0 || (K % 16) != 0 || N <= 0) return -1;
+    if ((K % 128) == 0) {
+        int blocks = (N + 15) / 16;
+        if (w_scale_f32 != 0) {
+            df_linear_mma_kernel<true><<<blocks, 8 * 32, 0, bl::g_stream>>>(
+                bl::as_t<const __nv_bfloat16>(x_bf16), M, K,
+                bl::as_ptr(w_data), bl::as_t<const float>(w_scale_f32), N,
+                bl::as_t<__nv_bfloat16>(out_bf16), bl::as_t<float>(out_f32));
+        } else {
+            df_linear_mma_kernel<false><<<blocks, 8 * 32, 0, bl::g_stream>>>(
+                bl::as_t<const __nv_bfloat16>(x_bf16), M, K,
+                bl::as_ptr(w_data), nullptr, N,
+                bl::as_t<__nv_bfloat16>(out_bf16), bl::as_t<float>(out_f32));
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : -2;
+    }
     int blocks = (N + 7) / 8;
     if (w_scale_f32 != 0) {
         df_linear_kernel<true><<<blocks, 256, 0, bl::g_stream>>>(
@@ -799,6 +1012,23 @@ int32_t bl_df_swiglu_linear(uint64_t x_bf16, int32_t M, int32_t K,
                             uint64_t wu_data, uint64_t wu_scale_f32,
                             int32_t N, uint64_t out_bf16) {
     if (M <= 0 || M > 8 || K <= 0 || (K % 16) != 0 || N <= 0) return -1;
+    if ((K % 128) == 0) {
+        int blocks = (N + 15) / 16;
+        if (wg_scale_f32 != 0) {
+            df_swiglu_mma_kernel<true><<<blocks, 6 * 32, 0, bl::g_stream>>>(
+                bl::as_t<const __nv_bfloat16>(x_bf16), M, K,
+                bl::as_ptr(wg_data), bl::as_t<const float>(wg_scale_f32),
+                bl::as_ptr(wu_data), bl::as_t<const float>(wu_scale_f32),
+                N, bl::as_t<__nv_bfloat16>(out_bf16));
+        } else {
+            df_swiglu_mma_kernel<false><<<blocks, 6 * 32, 0, bl::g_stream>>>(
+                bl::as_t<const __nv_bfloat16>(x_bf16), M, K,
+                bl::as_ptr(wg_data), nullptr,
+                bl::as_ptr(wu_data), nullptr,
+                N, bl::as_t<__nv_bfloat16>(out_bf16));
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : -2;
+    }
     int blocks = (N + 7) / 8;
     if (wg_scale_f32 != 0) {
         df_swiglu_linear_kernel<true><<<blocks, 256, 0, bl::g_stream>>>(
