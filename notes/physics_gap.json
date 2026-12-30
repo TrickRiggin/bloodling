@@ -1,0 +1,42 @@
+{
+  "format": "breakthrough-physics-gap-v1",
+  "chip": "rtx5090",
+  "peak_bw_gbs": 1792.0,
+  "peak_tflops": 419.0,
+  "effective_bw_gbs": 1183.5,
+  "bw_efficiency_pct": 66.0,
+  "one_stream_share_pct": 20.0,
+  "dram_traffic_tax": 1.0,
+  "dispatch_headroom_mult": 1.14,
+  "conservative_combined_multiplier": 4.1,
+  "ranked_breakthroughs": [
+    {
+      "breakthrough_class": "MULTI_TOKEN_EXACT_LANES",
+      "axis": "multi_token_lanes",
+      "multiplier_ceiling": 5.0,
+      "specialist_stack": "one-stream-lanes + drafter-forge + graph-and-dispatch-surgeon",
+      "why": "1-stream delivers 20.0% of N-stream total (220.0 vs 1100.0 tok/s)"
+    },
+    {
+      "breakthrough_class": "KERNEL_BW_AND_AUTOTUNE",
+      "axis": "bandwidth_and_layout",
+      "multiplier_ceiling": 1.29,
+      "specialist_stack": "breakthrough-architect autotune + kernel-contract + sass-and-air-diff",
+      "why": "effective decode BW is 1183.5 GB/s (66.0% of 1792 GB/s peak)"
+    },
+    {
+      "breakthrough_class": "ZERO_HOST_DISPATCH",
+      "axis": "zero_host_dispatch",
+      "multiplier_ceiling": 1.14,
+      "specialist_stack": "graph-and-dispatch-surgeon",
+      "why": "GPU busy is 85.0% (target >= 97% via indirect graphs and device-side acceptance)"
+    },
+    {
+      "breakthrough_class": "DRAM_TRAFFIC_AND_LAYOUT_FUSION",
+      "axis": "dram_traffic_fusion",
+      "multiplier_ceiling": 1.0,
+      "specialist_stack": "kernel-contract + sass-and-air-diff",
+      "why": "measured step moves 1.00x theoretical minimum weights+KV bytes"
+    }
+  ]
+}

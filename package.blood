@@ -1,0 +1,11 @@
+Package {
+    name: "bloodling",
+    entry: "bloodling.main",
+    ffi: Ffi {
+        symbols: ["bl_*"],
+        linux: Link {
+            libs: ["bloodling_cuda"],
+            lib_dirs: ["cuda/build"],
+        },
+    },
+}

@@ -1,0 +1,27 @@
+{
+  "baseline_tps": 220.0,
+  "combined_multiplier": 6.427,
+  "projected_tps": 1413.89,
+  "axes": {
+    "bandwidth_and_layout": {
+      "selected": "fp8_dense_and_head_swizzle",
+      "multiplier": 1.48,
+      "superseded_count": 0
+    },
+    "dram_traffic_fusion": {
+      "selected": "fused_norm_sconv_epilogues",
+      "multiplier": 1.15,
+      "superseded_count": 0
+    },
+    "zero_host_dispatch": {
+      "selected": "cuda_graph_device_verify",
+      "multiplier": 1.18,
+      "superseded_count": 0
+    },
+    "multi_token_lanes": {
+      "selected": "dflash2_parallel_block8_drafter",
+      "multiplier": 3.2,
+      "superseded_count": 0
+    }
+  }
+}

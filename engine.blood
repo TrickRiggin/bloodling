@@ -1,0 +1,516 @@
+namespace bloodling
+
+// Blood-driven 48-visit Inkling 2 Mini forward pass, KV cache state, CUDA graph capture/replay,
+// and speculative-ready multi-token (M=1..8) decode engine.
+
+pub struct KvState {
+    pub max_ctx: i32
+    pub k_rings: Vec<u64>     // 40 sliding rings: [WINDOW, KV_DIM] BF16
+    pub v_rings: Vec<u64>
+    pub ring_kpos: Vec<u64>   // 40 rings: [WINDOW] i64 (-1 = empty)
+    pub k_full: Vec<u64>      // 8 full caches: [max_ctx, KV_DIM] BF16
+    pub v_full: Vec<u64>
+    pub conv_k: Vec<u64>      // 48 visits: [14, KV_DIM] FP32 (0..2 live state, 3..13 spec history)
+    pub conv_v: Vec<u64>
+    pub conv_attn: Vec<u64>   // 48 visits: [14, H] FP32
+    pub conv_mlp: Vec<u64>    // 48 visits: [14, H] FP32
+    // Speculative rollback device pointer tables & 8-slot sliding ring backups
+    pub ring_k_tbl: u64       // [40] u64
+    pub ring_v_tbl: u64       // [40] u64
+    pub ring_kpos_tbl: u64    // [40] u64
+    pub conv_k_tbl: u64       // [48] u64
+    pub conv_v_tbl: u64       // [48] u64
+    pub conv_attn_tbl: u64    // [48] u64
+    pub conv_mlp_tbl: u64     // [48] u64
+    pub bak_k: u64            // [40, 8, KV_DIM] BF16
+    pub bak_v: u64            // [40, 8, KV_DIM] BF16
+    pub bak_kpos: u64         // [40, 8] i64
+    pub allocs: Vec<u64>
+}
+
+pub struct WorkBufs {
+    pub m: i32
+    // Inputs / outputs
+    pub d_tokens: u64         // [M] i64
+    pub d_pos: u64            // [1] i64
+    pub d_next_tokens: u64    // [M] i64
+    pub d_logits: u64         // [M, UNPADDED_VOCAB] FP32
+    pub d_taps: u64           // [M, 4, H] BF16 (ready for Phase 2 DFlash2 / DSpark!)
+
+    // Residual block stack [M, H] FP32
+    pub b0: u64
+    pub b1: u64
+    pub b2_0: u64
+    pub b2_1: u64
+    pub b2_2: u64
+    pub e_0: u64
+    pub e_1: u64
+    pub e_2: u64
+    pub hid: u64
+    pub part: u64
+
+    // Per-visit activations
+    pub mixf: u64             // [3, M, H] FP32
+    pub msgs: u64             // [4, M, H] FP32
+    pub xin: u64              // [3, M, H] BF16
+    pub proj_full: u64        // [M, PROJ_ROWS_FULL] FP32
+    pub attn_out: u64         // [M, Q_DIM] BF16
+    pub y: u64                // [M, H] FP32
+    pub mixm: u64             // [M, H] FP32
+    pub xm: u64               // [M, H] BF16
+    pub idx: u64              // [M, TOP_K] i32
+    pub wts: u64              // [M, TOP_K] FP32
+    pub act: u64              // [M, TOP_K, INTER] BF16
+    pub y2: u64               // [M, H] FP32
+    pub xf: u64               // [M, H] BF16
+
+    // Pre-uploaded segment tables & block-pointer tables (zero H2D inside 48-visit loop -> CUDA Graph ready!)
+    pub seg_sliding_single: u64
+    pub seg_sliding_multi: u64
+    pub seg_full: u64
+    pub blk_tables_attn: Vec<u64> // 48 entries (one per visit)
+    pub blk_counts_attn: Vec<i32>
+    pub blk_tables_mlp: Vec<u64>  // 48 entries
+    pub blk_counts_mlp: Vec<i32>
+    pub blk_msg_p1: u64           // [B2_0]
+    pub blk_msg_p2: u64           // [B2_1]
+    pub blk_final: u64            // [B0, B1, B2_2, E_2]
+
+    pub graph_exec: u64
+    pub allocs: Vec<u64>
+}
+
+priv fn alloc_zero(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let p = BlCuda.alloc(bytes)
+    if p == 0 { fail LoadError { msg: "GPU OOM allocating $bytes bytes" } }
+    let _ = BlCuda.zero(p, bytes)
+    allocs.push(p)
+    p
+}
+
+priv fn upload_u64_table(mut allocs: Vec<u64>, vals: Vec<u64>) -> u64 needs { BlCuda } fails { LoadError } {
+    if vals.len() == 0 { return 0 }
+    let p = BlCuda.alloc(vals.len() * 8)
+    if p == 0 { fail LoadError { msg: "GPU OOM allocating ptr table" } }
+    let _ = BlCuda.upload_u64(p, vals, vals.len().to_i64())
+    allocs.push(p)
+    p
+}
+
+pub fn create_kv_state(max_ctx: i32) -> KvState needs { BlCuda } fails { LoadError } {
+    let allocs: Vec<u64> = []
+    let k_rings: Vec<u64> = []
+    let v_rings: Vec<u64> = []
+    let ring_kpos: Vec<u64> = []
+    let ring_bytes = RING_CAP.to_u64() * KV_DIM.to_u64() * 2
+    for _ in 0..NUM_SLIDING_VISITS.to_u64() {
+        k_rings.push(alloc_zero(mut allocs, ring_bytes)?)
+        v_rings.push(alloc_zero(mut allocs, ring_bytes)?)
+        let kp = alloc_zero(mut allocs, RING_CAP.to_u64() * 8)?
+        let _ = BlCuda.fill_i64(kp, -1, RING_CAP.to_i64())
+        ring_kpos.push(kp)
+    }
+
+    let k_full: Vec<u64> = []
+    let v_full: Vec<u64> = []
+    let full_bytes = max_ctx.to_u64() * KV_DIM.to_u64() * 2
+    for _ in 0..NUM_FULL_VISITS.to_u64() {
+        k_full.push(alloc_zero(mut allocs, full_bytes)?)
+        v_full.push(alloc_zero(mut allocs, full_bytes)?)
+    }
+
+    let conv_k: Vec<u64> = []
+    let conv_v: Vec<u64> = []
+    let conv_attn: Vec<u64> = []
+    let conv_mlp: Vec<u64> = []
+    let ckv_bytes = 14 * KV_DIM.to_u64() * 4
+    let ch_bytes = 14 * H.to_u64() * 4
+    for _ in 0..NUM_VISITS.to_u64() {
+        conv_k.push(alloc_zero(mut allocs, ckv_bytes)?)
+        conv_v.push(alloc_zero(mut allocs, ckv_bytes)?)
+        conv_attn.push(alloc_zero(mut allocs, ch_bytes)?)
+        conv_mlp.push(alloc_zero(mut allocs, ch_bytes)?)
+    }
+
+    let ring_k_tbl    = upload_u64_table(mut allocs, k_rings.clone())?
+    let ring_v_tbl    = upload_u64_table(mut allocs, v_rings.clone())?
+    let ring_kpos_tbl = upload_u64_table(mut allocs, ring_kpos.clone())?
+    let conv_k_tbl    = upload_u64_table(mut allocs, conv_k.clone())?
+    let conv_v_tbl    = upload_u64_table(mut allocs, conv_v.clone())?
+    let conv_attn_tbl = upload_u64_table(mut allocs, conv_attn.clone())?
+    let conv_mlp_tbl  = upload_u64_table(mut allocs, conv_mlp.clone())?
+    let bak_kv_bytes  = NUM_SLIDING_VISITS.to_u64() * 8 * KV_DIM.to_u64() * 2
+    let bak_k         = alloc_zero(mut allocs, bak_kv_bytes)?
+    let bak_v         = alloc_zero(mut allocs, bak_kv_bytes)?
+    let bak_kpos      = alloc_zero(mut allocs, NUM_SLIDING_VISITS.to_u64() * 8 * 8)?
+
+    let _ = BlCuda.sync()
+    KvState {
+        max_ctx: max_ctx,
+        k_rings: k_rings,
+        v_rings: v_rings,
+        ring_kpos: ring_kpos,
+        k_full: k_full,
+        v_full: v_full,
+        conv_k: conv_k,
+        conv_v: conv_v,
+        conv_attn: conv_attn,
+        conv_mlp: conv_mlp,
+        ring_k_tbl: ring_k_tbl,
+        ring_v_tbl: ring_v_tbl,
+        ring_kpos_tbl: ring_kpos_tbl,
+        conv_k_tbl: conv_k_tbl,
+        conv_v_tbl: conv_v_tbl,
+        conv_attn_tbl: conv_attn_tbl,
+        conv_mlp_tbl: conv_mlp_tbl,
+        bak_k: bak_k,
+        bak_v: bak_v,
+        bak_kpos: bak_kpos,
+        allocs: allocs,
+    }
+}
+
+pub fn reset_kv_state(st: KvState) needs { BlCuda } {
+    let ckv_bytes = 14 * KV_DIM.to_u64() * 4
+    let ch_bytes = 14 * H.to_u64() * 4
+    for i in 0..NUM_SLIDING_VISITS.to_u64() {
+        let _ = BlCuda.fill_i64(st.ring_kpos[i], -1, RING_CAP.to_i64())
+    }
+    for v in 0..NUM_VISITS.to_u64() {
+        let _ = BlCuda.zero(st.conv_k[v], ckv_bytes)
+        let _ = BlCuda.zero(st.conv_v[v], ckv_bytes)
+        let _ = BlCuda.zero(st.conv_attn[v], ch_bytes)
+        let _ = BlCuda.zero(st.conv_mlp[v], ch_bytes)
+    }
+    let _ = BlCuda.sync()
+}
+
+pub fn free_kv_state(st: KvState) needs { BlCuda } {
+    for p in st.allocs { let _ = BlCuda.free(p) }
+}
+
+priv fn b2_ptr(b2_0: u64, b2_1: u64, b2_2: u64, pass: i32) -> u64 {
+    if pass == 0 { b2_0 } else if pass == 1 { b2_1 } else { b2_2 }
+}
+
+priv fn e_ptr(e_0: u64, e_1: u64, e_2: u64, pass: i32) -> u64 {
+    if pass == 0 { e_0 } else if pass == 1 { e_1 } else { e_2 }
+}
+
+priv fn hid_for_visit(l: i32, pass: i32, b0: u64, b1: u64, b2_0: u64, b2_1: u64, b2_2: u64, e_2: u64, hid: u64) -> u64 {
+    if l == 0 { b0 }
+    else if l == 6 { b1 }
+    else if l == 12 { b2_ptr(b2_0, b2_1, b2_2, pass) }
+    else if l == 18 { e_2 }
+    else { hid }
+}
+
+pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } fails { LoadError } {
+    let allocs: Vec<u64> = []
+    let mu = m.to_u64()
+    let hu = H.to_u64()
+    let mh_f32 = mu * hu * 4
+    let mh_bf16 = mu * hu * 2
+
+    let d_tokens = alloc_zero(mut allocs, mu * 8)?
+    let d_pos = alloc_zero(mut allocs, 8)?
+    let d_next_tokens = alloc_zero(mut allocs, mu * 8)?
+    let d_logits = alloc_zero(mut allocs, mu * UNPADDED_VOCAB.to_u64() * 4)?
+    let d_taps = alloc_zero(mut allocs, mu * NUM_TAPS.to_u64() * hu * 2)?
+
+    let b0 = alloc_zero(mut allocs, mh_f32)?
+    let b1 = alloc_zero(mut allocs, mh_f32)?
+    let b2_0 = alloc_zero(mut allocs, mh_f32)?
+    let b2_1 = alloc_zero(mut allocs, mh_f32)?
+    let b2_2 = alloc_zero(mut allocs, mh_f32)?
+    let e_0 = alloc_zero(mut allocs, mh_f32)?
+    let e_1 = alloc_zero(mut allocs, mh_f32)?
+    let e_2 = alloc_zero(mut allocs, mh_f32)?
+    let hid = alloc_zero(mut allocs, mh_f32)?
+    let part = alloc_zero(mut allocs, mh_f32)?
+
+    let mixf = alloc_zero(mut allocs, 3 * mh_f32)?
+    let msgs = alloc_zero(mut allocs, 4 * mh_f32)?
+    let xin = alloc_zero(mut allocs, 3 * mh_bf16)?
+    let proj_full = alloc_zero(mut allocs, mu * PROJ_ROWS_FULL.to_u64() * 4)?
+    let attn_out = alloc_zero(mut allocs, mu * Q_DIM.to_u64() * 2)?
+    let y = alloc_zero(mut allocs, mh_f32)?
+    let mixm = alloc_zero(mut allocs, mh_f32)?
+    let xm = alloc_zero(mut allocs, mh_bf16)?
+    let idx = alloc_zero(mut allocs, mu * TOP_K.to_u64() * 4)?
+    let wts = alloc_zero(mut allocs, mu * TOP_K.to_u64() * 4)?
+    let act = alloc_zero(mut allocs, mu * TOP_K.to_u64() * INTER.to_u64() * 2)?
+    let y2 = alloc_zero(mut allocs, mh_f32)?
+    let xf = alloc_zero(mut allocs, mh_bf16)?
+
+    // Segment layouts
+    let ss_vec = seg_layout(false, true)
+    let sm_vec = seg_layout(false, false)
+    let sf_vec = seg_layout(true, false)
+    let seg_ss = alloc_zero(mut allocs, ss_vec.len() * 4)?
+    let seg_sm = alloc_zero(mut allocs, sm_vec.len() * 4)?
+    let seg_sf = alloc_zero(mut allocs, sf_vec.len() * 4)?
+    let _ = BlCuda.upload_i32(seg_ss, ss_vec, ss_vec.len().to_i64())
+    let _ = BlCuda.upload_i32(seg_sm, sm_vec, sm_vec.len().to_i64())
+    let _ = BlCuda.upload_i32(seg_sf, sf_vec, sf_vec.len().to_i64())
+
+    // Precompute block-pointer tables for all 48 visits (attn & mlp)
+    let blk_tables_attn: Vec<u64> = []
+    let blk_counts_attn: Vec<i32> = []
+    let blk_tables_mlp: Vec<u64> = []
+    let blk_counts_mlp: Vec<i32> = []
+    for vi in 0..NUM_VISITS.to_u64() {
+        let v = plan[vi]
+        let l = v.layer
+        let p = v.pass
+        let blks: Vec<u64> = []
+        if l >= 1 { blks.push(b0) }
+        if l >= 7 { blks.push(b1) }
+        if l >= 13 {
+            let b2p = if l < LOOP_END { b2_ptr(b2_0, b2_1, b2_2, p) } else { b2_2 }
+            blks.push(b2p)
+        }
+        if l >= 19 { blks.push(e_2) }
+        blk_counts_attn.push(blks.len().to_i32())
+        blk_tables_attn.push(upload_u64_table(mut allocs, blks.clone())?)
+
+        let mblks = blks
+        if v.is_boundary {
+            mblks.push(hid_for_visit(l, p, b0, b1, b2_0, b2_1, b2_2, e_2, hid))
+        }
+        blk_counts_mlp.push(mblks.len().to_i32())
+        blk_tables_mlp.push(upload_u64_table(mut allocs, mblks)?)
+    }
+
+    let blk_msg_p1 = upload_u64_table(mut allocs, [b2_0])?
+    let blk_msg_p2 = upload_u64_table(mut allocs, [b2_1])?
+    let blk_final = upload_u64_table(mut allocs, [b0, b1, b2_2, e_2])?
+
+    let _ = BlCuda.sync()
+    WorkBufs {
+        m: m,
+        d_tokens: d_tokens,
+        d_pos: d_pos,
+        d_next_tokens: d_next_tokens,
+        d_logits: d_logits,
+        d_taps: d_taps,
+        b0: b0, b1: b1, b2_0: b2_0, b2_1: b2_1, b2_2: b2_2,
+        e_0: e_0, e_1: e_1, e_2: e_2, hid: hid, part: part,
+        mixf: mixf, msgs: msgs, xin: xin, proj_full: proj_full,
+        attn_out: attn_out, y: y, mixm: mixm, xm: xm,
+        idx: idx, wts: wts, act: act, y2: y2, xf: xf,
+        seg_sliding_single: seg_ss,
+        seg_sliding_multi: seg_sm,
+        seg_full: seg_sf,
+        blk_tables_attn: blk_tables_attn,
+        blk_counts_attn: blk_counts_attn,
+        blk_tables_mlp: blk_tables_mlp,
+        blk_counts_mlp: blk_counts_mlp,
+        blk_msg_p1: blk_msg_p1,
+        blk_msg_p2: blk_msg_p2,
+        blk_final: blk_final,
+        graph_exec: 0,
+        allocs: allocs,
+    }
+}
+
+pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
+    if b.graph_exec != 0 { let _ = BlCuda.graph_destroy(b.graph_exec) }
+    for p in b.allocs { let _ = BlCuda.free(p) }
+}
+
+// Blood executes the entire 48-visit Inkling 2 Mini forward pass (either eagerly or inside CUDA graph capture!)
+pub fn launch_forward_48(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>) -> i32 needs { BlCuda } {
+    let m = b.m
+    let slab_f32_bytes = m.to_u64() * H.to_u64() * 4
+
+    // 0. Embed + RMSNorm -> B0
+    let rc0 = BlCuda.embed_norm(b.d_tokens, m, w.embed, w.embed_norm, b.b0)
+    if rc0 != 0 { return rc0 }
+
+    // 1..48: Blood drives all 48 visits across the 24 physical layers
+    for vi in 0..NUM_VISITS.to_u64() {
+        let v = plan[vi]
+        let l = v.layer
+        let p = v.pass
+        let layer = w.layers[l.to_u64()]
+
+        // Determine hid target, base, and write entering this visit
+        let hid_dst = hid_for_visit(l, p, b.b0, b.b1, b.b2_0, b.b2_1, b.b2_2, b.e_2, b.hid)
+        let base_ptr: u64 = if vi == 0 { b.b0 } else if l == LOOP_START && p > 0 { b.b1 } else { b.part }
+        let write_ptr: u64 = if vi == 0 || (l == LOOP_START && p > 0) { 0 } else { b.y2 }
+
+        // Cross-pass message mix for loop passes 2 & 3 (p == 1 or 2)
+        if v.has_msgs {
+            let loop_i = (l - LOOP_START).to_u64()
+            let prev_e = e_ptr(b.e_0, b.e_1, b.e_2, p - 1)
+            let src_base = if loop_i == 0 { b.part } else { prev_e }
+            let src_write = if loop_i == 0 { b.y2 } else { 0 }
+            let msg_part = if loop_i == 0 { prev_e } else { 0 }
+            let msg_blk = if p == 1 { b.blk_msg_p1 } else { b.blk_msg_p2 }
+            let mq_ptr = w.message_queries + loop_i * 4 * H.to_u64() * 4
+            let rcm = BlCuda.mix(msg_blk, 1, src_base, src_write, msg_part,
+                                 mq_ptr, 4, 0, 0, b.msgs, 0, 0, m)
+            if rcm != 0 { return rcm }
+        }
+
+        // Attention read mix (+ optional DSpark/DFlash2 tap capture at visits 5, 23, 41)
+        let partial_out = if hid_dst != base_ptr { hid_dst } else { 0 }
+        let tap_ptr: u64 = if v.tap_slot >= 0 {
+            b.d_taps + v.tap_slot.to_u64() * H.to_u64() * 2
+        } else { 0 }
+        let tap_stride: i64 = (NUM_TAPS * H).to_i64()
+        let attn_q = if l > 0 { layer.attn_query } else { 0 }
+        let attn_q_cnt = if l > 0 { layer.attn_query_q } else { 1 }
+
+        if v.has_msgs {
+            let rca = BlCuda.mix(b.blk_tables_attn[vi], b.blk_counts_attn[vi],
+                                 base_ptr, write_ptr, partial_out,
+                                 attn_q, attn_q_cnt, 0, 0, b.mixf, tap_ptr, tap_stride, m)
+            if rca != 0 { return rca }
+            let h_shared: i32 = if v.is_full { 0 } else { 1 }
+            let rcg = BlCuda.message_gates(b.mixf, h_shared, b.msgs, 3, m,
+                                           layer.qkv_gate_down, layer.qkv_gate_forget, layer.qkv_gate_gain,
+                                           layer.attn_norm3, b.xin, 0)
+            if rcg != 0 { return rcg }
+        } else {
+            let rca = BlCuda.mix(b.blk_tables_attn[vi], b.blk_counts_attn[vi],
+                                 base_ptr, write_ptr, partial_out,
+                                 attn_q, attn_q_cnt, layer.attn_norm3, b.xin, 0, tap_ptr, tap_stride, m)
+            if rca != 0 { return rca }
+        }
+
+        // Multi-segment attention projection
+        let single_in = !v.is_full && !v.has_msgs
+        let seg_ptr = if v.is_full { b.seg_full } else if single_in { b.seg_sliding_single } else { b.seg_sliding_multi }
+        let r_proj = proj_rows_for(v.is_full)
+        let rcp = BlCuda.proj(b.xin, m, layer.wproj, layer.wproj_scale, r_proj, seg_ptr, num_segs_for(v.is_full), b.proj_full)
+        if rcp != 0 { return rcp }
+
+        // Exact causal attention (sliding ring or full cache)
+        let is_full_i: i32 = if v.is_full { 1 } else { 0 }
+        let kc = if v.is_full { st.k_full[v.full_idx.to_u64()] } else { st.k_rings[v.ring_idx.to_u64()] }
+        let vc = if v.is_full { st.v_full[v.full_idx.to_u64()] } else { st.v_rings[v.ring_idx.to_u64()] }
+        let kpos = if v.is_full { 0 } else { st.ring_kpos[v.ring_idx.to_u64()] }
+        let crows = if v.is_full { st.max_ctx } else { RING_CAP }
+        let rcat = BlCuda.attn_decode(b.proj_full, m, r_proj, is_full_i,
+                                      layer.q_scale, layer.r_scale, layer.rel_proj,
+                                      layer.k_conv, layer.v_conv,
+                                      st.conv_k[vi], st.conv_v[vi],
+                                      kc, vc, kpos, crows, b.d_pos, 0, 0, b.attn_out)
+        if rcat != 0 { return rcat }
+
+        // Attention output projection + post-attn 4-tap sconv
+        let rcpo = BlCuda.proj_conv(b.attn_out, m, layer.wo, layer.wo_scale,
+                                    layer.attn_conv, st.conv_attn[vi], b.y)
+        if rcpo != 0 { return rcpo }
+
+        // MLP read mix (+ optional message gate)
+        let mbase: u64 = if v.is_boundary { 0 } else { hid_dst }
+        if v.has_msgs {
+            let rcm2 = BlCuda.mix(b.blk_tables_mlp[vi], b.blk_counts_mlp[vi],
+                                  mbase, b.y, b.part,
+                                  layer.mlp_query, 1, 0, 0, b.mixm, 0, 0, m)
+            if rcm2 != 0 { return rcm2 }
+            let rcg2 = BlCuda.message_gates(b.mixm, 0, b.msgs + 3 * slab_f32_bytes, 1, m,
+                                            layer.mlp_gate_down, layer.mlp_gate_forget, layer.mlp_gate_gain,
+                                            layer.mlp_norm, b.xm, 0)
+            if rcg2 != 0 { return rcg2 }
+        } else {
+            let rcm2 = BlCuda.mix(b.blk_tables_mlp[vi], b.blk_counts_mlp[vi],
+                                  mbase, b.y, b.part,
+                                  layer.mlp_query, 1, layer.mlp_norm, b.xm, 0, 0, 0, m)
+            if rcm2 != 0 { return rcm2 }
+        }
+
+        // Router + Routed MoE (NVFP4 layers 0..19, MXFP8 layers 20..23)
+        let rcr = BlCuda.router(b.xm, m, layer.router_w, layer.router_bias, b.idx, b.wts)
+        if rcr != 0 { return rcr }
+        let rcu = BlCuda.moe_up(b.xm, m, b.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b.act)
+        if rcu != 0 { return rcu }
+        let rcd = BlCuda.moe_down(b.act, m, b.idx, b.wts, layer.w2, layer.w2_scale, layer.w2_factor,
+                                  layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b.y2)
+        if rcd != 0 { return rcd }
+    }
+
+    // Final AttnRes read + RMSNorm -> xf (+ capture post-final-norm tap slot 3 for DFlash2!)
+    let tap4_ptr = b.d_taps + 3 * H.to_u64() * 2
+    let tap4_neg_stride: i64 = 0 - (NUM_TAPS * H).to_i64()
+    let rcf = BlCuda.mix(b.blk_final, 4, b.part, b.y2, 0,
+                         w.final_query, 1, w.final_norm, b.xf, 0, tap4_ptr, tap4_neg_stride, m)
+    if rcf != 0 { return rcf }
+
+    // LM Head + softcap(30.0) + GPU Argmax
+    let rch = BlCuda.head(b.xf, m, w.unembed, w.unembed_scale, UNPADDED_VOCAB, b.d_logits)
+    if rch != 0 { return rch }
+    BlCuda.argmax(b.d_logits, m, UNPADDED_VOCAB, b.d_next_tokens)
+}
+
+pub fn capture_decode_graph(w: ModelWeights, st: KvState, mut b: WorkBufs, plan: Vec<Visit>) -> bool needs { BlCuda } {
+    if b.graph_exec != 0 {
+        let _ = BlCuda.graph_destroy(b.graph_exec)
+        b.graph_exec = 0
+    }
+    let _ = BlCuda.sync()
+    if BlCuda.graph_begin() != 0 { return false }
+    let rc = launch_forward_48(w, st, b, plan)
+    let g = BlCuda.graph_end()
+    if rc != 0 || g == 0 {
+        if g != 0 { let _ = BlCuda.graph_destroy(g) }
+        return false
+    }
+    b.graph_exec = g
+    true
+}
+
+// Capture M=8 target verification graph WITH conv-history recording baked in for bit-exact rollback!
+pub fn capture_spec_verify_graph(w: ModelWeights, st: KvState, mut b8: WorkBufs, plan: Vec<Visit>) -> bool needs { BlCuda } {
+    let _ = BlCuda.set_spec_record(1)
+    let ok = capture_decode_graph(w, st, mut b8, plan)
+    let _ = BlCuda.set_spec_record(0)
+    ok
+}
+
+pub fn spec_verify_block8(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
+                          blk: Vec<i64>, pos: i64, use_graph: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
+    if BlCuda.spec_save_rings(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
+                              st.bak_k, st.bak_v, st.bak_kpos, pos) != 0 {
+        fail LoadError { msg: "spec_save_rings failed" }
+    }
+    if use_graph && b8.graph_exec != 0 {
+        return step_tokens(w, st, b8, plan, blk, pos, true)?
+    }
+    let _ = BlCuda.set_spec_record(1)
+    let out = step_tokens(w, st, b8, plan, blk, pos, false)?
+    let _ = BlCuda.set_spec_record(0)
+    out
+}
+
+pub fn spec_rollback_to(st: KvState, pos: i64, n_commit: i32) needs { BlCuda } fails { LoadError } {
+    if n_commit < 8 {
+        if BlCuda.spec_rollback(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
+                                st.bak_k, st.bak_v, st.bak_kpos,
+                                st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl, st.conv_mlp_tbl,
+                                pos, n_commit) != 0 {
+            fail LoadError { msg: "spec_rollback failed" }
+        }
+    }
+}
+
+pub fn step_tokens(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
+                   tokens: Vec<i64>, pos: i64, use_graph: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
+    let pos_arr: Vec<i64> = [pos]
+    let _ = BlCuda.upload_i64(b.d_tokens, tokens, b.m.to_i64())
+    let _ = BlCuda.upload_i64(b.d_pos, pos_arr, 1)
+    let rc = if use_graph && b.graph_exec != 0 {
+        BlCuda.graph_launch(b.graph_exec)
+    } else {
+        launch_forward_48(w, st, b, plan)
+    }
+    if rc != 0 { fail LoadError { msg: "forward step failed (rc=$rc)" } }
+    let out: Vec<i64> = Vec.filled(b.m.to_u64(), 0)
+    if BlCuda.download_i64(mut out, b.d_next_tokens, b.m.to_i64()) != 0 {
+        fail LoadError { msg: "download next_tokens failed" }
+    }
+    out
+}

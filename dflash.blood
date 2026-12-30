@@ -1,0 +1,409 @@
+namespace bloodling
+
+// Blood-driven Inkling-2-Mini-DFlash2 parallel block-8 diffusion drafter.
+// Loads all 81 DFlash2 tensors natively via Blood's safetensors parser, manages the 5-layer
+// sliding-window KV context rings, captures the entire 5-layer diffusion block + raw LM head +
+// top-16 + rank-256 Markov candidate selector into a single CUDA Graph, and produces 7 coherent
+// draft tokens per call for lossless M=8 target verification!
+
+pub const DF_LAYERS: i32 = 5
+pub const DF_Q_HEADS: i32 = 32
+pub const DF_KV_HEADS: i32 = 8
+pub const DF_HEAD_DIM: i32 = 128
+pub const DF_Q_DIM: i32 = 4096
+pub const DF_KV_DIM: i32 = 1024
+pub const DF_QKV_DIM: i32 = 6144
+pub const DF_INTER: i32 = 6912
+pub const DF_BLOCK: i32 = 8
+pub const DF_SLOTS: i32 = 7
+pub const DF_CONV_PROJ: i32 = 576
+pub const DF_RING: i32 = 2048
+pub const DF_RANK: i32 = 256
+pub const DF_TOPK: i32 = 16
+pub const DF_MASK_ID: i64 = 200056
+
+@derive(Copy)
+pub struct DFlashLayerWeights {
+    pub input_ln: u64            // [2304] BF16
+    pub post_attn_ln: u64        // [2304] BF16
+    pub attn_conv_base: u64      // [2, 2, 2304] BF16
+    pub attn_conv_proj: u64      // [576, 2304] BF16 or FP8
+    pub attn_conv_proj_sc: u64   // [576] FP32 or 0
+    pub mlp_conv_base: u64       // [2, 2, 2304] BF16
+    pub mlp_conv_proj: u64       // [576, 2304] BF16 or FP8
+    pub mlp_conv_proj_sc: u64    // [576] FP32 or 0
+    pub qkv: u64                 // stacked [6144, 2304] = [q(4096); k(1024); v(1024)]
+    pub qkv_sc: u64              // [6144] FP32 or 0
+    pub q_norm: u64              // [128] BF16
+    pub k_norm: u64              // [128] BF16
+    pub o_proj: u64              // [2304, 4096]
+    pub o_proj_sc: u64
+    pub gate_proj: u64           // [6912, 2304]
+    pub gate_proj_sc: u64
+    pub up_proj: u64             // [6912, 2304]
+    pub up_proj_sc: u64
+    pub down_proj: u64           // [2304, 6912]
+    pub down_proj_sc: u64
+}
+
+pub struct DFlashWeights {
+    pub dense_fp8: bool
+    pub total_vram_bytes: u64
+    pub fc: u64                  // [2304, 9216]
+    pub fc_sc: u64
+    pub hidden_norm: u64         // [2304] BF16
+    pub final_norm: u64          // [2304] BF16
+    pub hidden_proj: u64         // [256, 2304]
+    pub hidden_proj_sc: u64
+    pub pred_cb: u64             // [201024, 256] BF16
+    pub succ_cb: u64             // [201024, 256] BF16
+    pub layers: Vec<DFlashLayerWeights>
+    pub allocs: Vec<u64>
+}
+
+pub struct DFlashState {
+    pub k_rings: Vec<u64>        // 5 layers: [2048, 1024] BF16
+    pub v_rings: Vec<u64>        // 5 layers: [2048, 1024] BF16
+    pub d_anchor: u64            // [1] i64
+    pub d_frontier: u64          // [1] i64
+    pub d_ctx_fc: u64            // [8, 2304] BF16
+    pub d_ctx_h: u64             // [8, 2304] BF16
+    pub d_ctx_kv: u64            // [8, 2048] BF16
+    pub d_x: u64                 // [8, 2304] BF16
+    pub d_n: u64                 // [8, 2304] BF16
+    pub d_conv_proj: u64         // [8, 576] BF16
+    pub d_conv_in: u64           // [8, 2304] BF16
+    pub d_qkv: u64               // [8, 6144] BF16
+    pub d_q: u64                 // [8, 4096] BF16
+    pub d_k: u64                 // [8, 1024] BF16
+    pub d_v: u64                 // [8, 1024] BF16
+    pub d_attn_out: u64          // [8, 4096] BF16
+    pub d_sub_out: u64           // [8, 2304] BF16
+    pub d_mlp_h: u64             // [8, 6912] BF16
+    pub d_g: u64                 // [7, 256] FP32
+    pub d_logits: u64            // [7, UNPADDED_VOCAB] FP32
+    pub d_topk_vals: u64         // [7, 16] FP32
+    pub d_topk_ids: u64          // [7, 16] i32
+    pub d_drafts: u64            // [7] i64
+    pub graph_exec: u64
+    pub allocs: Vec<u64>
+}
+
+priv fn load_df_linear(sf: SafetensorsFile, name: str, rows: i32, cols: i32, dense_fp8: bool,
+                       mut allocs: Vec<u64>, mut total: u64,
+                       mut out_ptr: u64, mut out_sc: u64) needs { BlCuda } fails { LoadError } {
+    let bf16_bytes = rows.to_u64() * cols.to_u64() * 2
+    let tmp = if dense_fp8 { BlCuda.alloc(bf16_bytes) } else { gpu_alloc(mut allocs, mut total, bf16_bytes)? }
+    if tmp == 0 { fail LoadError { msg: "OOM loading $name" } }
+    upload_bf16_into(sf, name, tmp, bf16_bytes)?
+    if dense_fp8 {
+        convert_to_fp8(tmp, rows, cols, mut allocs, mut total, mut out_ptr, mut out_sc)?
+        let _ = BlCuda.free(tmp)
+    } else {
+        out_ptr = tmp
+        out_sc = 0
+    }
+}
+
+pub fn load_dflash_weights(dflash_dir: str, dense_fp8: bool) -> DFlashWeights needs { BlCuda } fails { LoadError, ParseError } {
+    let st_path = "$dflash_dir/model.safetensors"
+    let sf = open_safetensors(st_path)?
+    defer { let _ = BlCuda.mmap_close(sf.mmap_handle) }
+
+    let allocs: Vec<u64> = []
+    let total: u64 = 0
+
+    let fc: u64 = 0
+    let fc_sc: u64 = 0
+    load_df_linear(sf, "fc.weight", H, 4 * H, dense_fp8, mut allocs, mut total, mut fc, mut fc_sc)?
+    let hidden_norm = upload_raw_tensor(sf, "hidden_norm.weight", mut allocs, mut total)?
+    let final_norm = upload_raw_tensor(sf, "norm.weight", mut allocs, mut total)?
+
+    let hidden_proj: u64 = 0
+    let hidden_proj_sc: u64 = 0
+    load_df_linear(sf, "candidate_selector.hidden_projection.weight", DF_RANK, H, false,
+                   mut allocs, mut total, mut hidden_proj, mut hidden_proj_sc)?
+    let pred_cb = upload_raw_tensor(sf, "candidate_selector.predecessor_codebook", mut allocs, mut total)?
+    let succ_cb = upload_raw_tensor(sf, "candidate_selector.successor_codebook", mut allocs, mut total)?
+
+    let layers: Vec<DFlashLayerWeights> = []
+    for l_u in 0..DF_LAYERS.to_u64() {
+        let p = "layers.$l_u."
+        let input_ln = upload_raw_tensor(sf, "${p}input_layernorm.weight", mut allocs, mut total)?
+        let post_attn_ln = upload_raw_tensor(sf, "${p}post_attention_layernorm.weight", mut allocs, mut total)?
+        let attn_conv_base = upload_raw_tensor(sf, "${p}attention_conv.base_kernel", mut allocs, mut total)?
+        let mlp_conv_base = upload_raw_tensor(sf, "${p}mlp_conv.base_kernel", mut allocs, mut total)?
+
+        let acp: u64 = 0
+        let acp_sc: u64 = 0
+        load_df_linear(sf, "${p}attention_conv.kernel_projection.weight", DF_CONV_PROJ, H, dense_fp8,
+                       mut allocs, mut total, mut acp, mut acp_sc)?
+        let mcp: u64 = 0
+        let mcp_sc: u64 = 0
+        load_df_linear(sf, "${p}mlp_conv.kernel_projection.weight", DF_CONV_PROJ, H, dense_fp8,
+                       mut allocs, mut total, mut mcp, mut mcp_sc)?
+
+        // Stack q_proj [4096, 2304] + k_proj [1024, 2304] + v_proj [1024, 2304] -> [6144, 2304]
+        let qkv_bf16_bytes = DF_QKV_DIM.to_u64() * H.to_u64() * 2
+        let qkv_tmp = if dense_fp8 { BlCuda.alloc(qkv_bf16_bytes) } else { gpu_alloc(mut allocs, mut total, qkv_bf16_bytes)? }
+        if qkv_tmp == 0 { fail LoadError { msg: "OOM dflash qkv layer $l_u" } }
+        let q_bytes = DF_Q_DIM.to_u64() * H.to_u64() * 2
+        let kv_bytes = DF_KV_DIM.to_u64() * H.to_u64() * 2
+        upload_bf16_into(sf, "${p}self_attn.q_proj.weight", qkv_tmp, q_bytes)?
+        upload_bf16_into(sf, "${p}self_attn.k_proj.weight", qkv_tmp + q_bytes, kv_bytes)?
+        upload_bf16_into(sf, "${p}self_attn.v_proj.weight", qkv_tmp + q_bytes + kv_bytes, kv_bytes)?
+        let qkv: u64 = qkv_tmp
+        let qkv_sc: u64 = 0
+        if dense_fp8 {
+            convert_to_fp8(qkv_tmp, DF_QKV_DIM, H, mut allocs, mut total, mut qkv, mut qkv_sc)?
+            let _ = BlCuda.free(qkv_tmp)
+        }
+
+        let q_norm = upload_raw_tensor(sf, "${p}self_attn.q_norm.weight", mut allocs, mut total)?
+        let k_norm = upload_raw_tensor(sf, "${p}self_attn.k_norm.weight", mut allocs, mut total)?
+
+        let o_proj: u64 = 0
+        let o_proj_sc: u64 = 0
+        load_df_linear(sf, "${p}self_attn.o_proj.weight", H, DF_Q_DIM, dense_fp8,
+                       mut allocs, mut total, mut o_proj, mut o_proj_sc)?
+        let gate_proj: u64 = 0
+        let gate_proj_sc: u64 = 0
+        load_df_linear(sf, "${p}mlp.gate_proj.weight", DF_INTER, H, dense_fp8,
+                       mut allocs, mut total, mut gate_proj, mut gate_proj_sc)?
+        let up_proj: u64 = 0
+        let up_proj_sc: u64 = 0
+        load_df_linear(sf, "${p}mlp.up_proj.weight", DF_INTER, H, dense_fp8,
+                       mut allocs, mut total, mut up_proj, mut up_proj_sc)?
+        let down_proj: u64 = 0
+        let down_proj_sc: u64 = 0
+        load_df_linear(sf, "${p}mlp.down_proj.weight", H, DF_INTER, dense_fp8,
+                       mut allocs, mut total, mut down_proj, mut down_proj_sc)?
+
+        layers.push(DFlashLayerWeights {
+            input_ln: input_ln,
+            post_attn_ln: post_attn_ln,
+            attn_conv_base: attn_conv_base,
+            attn_conv_proj: acp,
+            attn_conv_proj_sc: acp_sc,
+            mlp_conv_base: mlp_conv_base,
+            mlp_conv_proj: mcp,
+            mlp_conv_proj_sc: mcp_sc,
+            qkv: qkv,
+            qkv_sc: qkv_sc,
+            q_norm: q_norm,
+            k_norm: k_norm,
+            o_proj: o_proj,
+            o_proj_sc: o_proj_sc,
+            gate_proj: gate_proj,
+            gate_proj_sc: gate_proj_sc,
+            up_proj: up_proj,
+            up_proj_sc: up_proj_sc,
+            down_proj: down_proj,
+            down_proj_sc: down_proj_sc,
+        })
+    }
+
+    let _ = BlCuda.sync()
+    DFlashWeights {
+        dense_fp8: dense_fp8,
+        total_vram_bytes: total,
+        fc: fc,
+        fc_sc: fc_sc,
+        hidden_norm: hidden_norm,
+        final_norm: final_norm,
+        hidden_proj: hidden_proj,
+        hidden_proj_sc: hidden_proj_sc,
+        pred_cb: pred_cb,
+        succ_cb: succ_cb,
+        layers: layers,
+        allocs: allocs,
+    }
+}
+
+pub fn free_dflash_weights(df: DFlashWeights) needs { BlCuda } {
+    for p in df.allocs { let _ = BlCuda.free(p) }
+}
+
+priv fn df_alloc_z(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let p = BlCuda.alloc(bytes)
+    if p == 0 { fail LoadError { msg: "GPU OOM allocating dflash state ($bytes bytes)" } }
+    let _ = BlCuda.zero(p, bytes)
+    allocs.push(p)
+    p
+}
+
+pub fn create_dflash_state() -> DFlashState needs { BlCuda } fails { LoadError } {
+    let allocs: Vec<u64> = []
+    let k_rings: Vec<u64> = []
+    let v_rings: Vec<u64> = []
+    let ring_bytes = DF_RING.to_u64() * DF_KV_DIM.to_u64() * 2
+    for _ in 0..DF_LAYERS.to_u64() {
+        k_rings.push(df_alloc_z(mut allocs, ring_bytes)?)
+        v_rings.push(df_alloc_z(mut allocs, ring_bytes)?)
+    }
+    let bu = DF_BLOCK.to_u64()
+    let hu = H.to_u64()
+    let d_anchor    = df_alloc_z(mut allocs, 8)?
+    let d_frontier  = df_alloc_z(mut allocs, 8)?
+    let d_ctx_fc    = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_ctx_h     = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_ctx_kv    = df_alloc_z(mut allocs, bu * (2 * DF_KV_DIM).to_u64() * 2)?
+    let d_x         = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_n         = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_conv_proj = df_alloc_z(mut allocs, bu * DF_CONV_PROJ.to_u64() * 2)?
+    let d_conv_in   = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_qkv       = df_alloc_z(mut allocs, bu * DF_QKV_DIM.to_u64() * 2)?
+    let d_q         = df_alloc_z(mut allocs, bu * DF_Q_DIM.to_u64() * 2)?
+    let d_k         = df_alloc_z(mut allocs, bu * DF_KV_DIM.to_u64() * 2)?
+    let d_v         = df_alloc_z(mut allocs, bu * DF_KV_DIM.to_u64() * 2)?
+    let d_attn_out  = df_alloc_z(mut allocs, bu * DF_Q_DIM.to_u64() * 2)?
+    let d_sub_out   = df_alloc_z(mut allocs, bu * hu * 2)?
+    let d_mlp_h     = df_alloc_z(mut allocs, bu * DF_INTER.to_u64() * 2)?
+    let d_g         = df_alloc_z(mut allocs, DF_SLOTS.to_u64() * DF_RANK.to_u64() * 4)?
+    let d_logits    = df_alloc_z(mut allocs, DF_SLOTS.to_u64() * UNPADDED_VOCAB.to_u64() * 4)?
+    let d_topk_vals = df_alloc_z(mut allocs, DF_SLOTS.to_u64() * DF_TOPK.to_u64() * 4)?
+    let d_topk_ids  = df_alloc_z(mut allocs, DF_SLOTS.to_u64() * DF_TOPK.to_u64() * 4)?
+    let d_drafts    = df_alloc_z(mut allocs, DF_SLOTS.to_u64() * 8)?
+    let _ = BlCuda.sync()
+    DFlashState {
+        k_rings: k_rings, v_rings: v_rings,
+        d_anchor: d_anchor, d_frontier: d_frontier,
+        d_ctx_fc: d_ctx_fc, d_ctx_h: d_ctx_h, d_ctx_kv: d_ctx_kv,
+        d_x: d_x, d_n: d_n, d_conv_proj: d_conv_proj, d_conv_in: d_conv_in,
+        d_qkv: d_qkv, d_q: d_q, d_k: d_k, d_v: d_v,
+        d_attn_out: d_attn_out, d_sub_out: d_sub_out, d_mlp_h: d_mlp_h,
+        d_g: d_g, d_logits: d_logits,
+        d_topk_vals: d_topk_vals, d_topk_ids: d_topk_ids, d_drafts: d_drafts,
+        graph_exec: 0, allocs: allocs,
+    }
+}
+
+pub fn reset_dflash_state(dfs: DFlashState) needs { BlCuda } {
+    let ring_bytes = DF_RING.to_u64() * DF_KV_DIM.to_u64() * 2
+    for l in 0..DF_LAYERS.to_u64() {
+        let _ = BlCuda.zero(dfs.k_rings[l], ring_bytes)
+        let _ = BlCuda.zero(dfs.v_rings[l], ring_bytes)
+    }
+    let _ = BlCuda.sync()
+}
+
+pub fn free_dflash_state(dfs: DFlashState) needs { BlCuda } {
+    if dfs.graph_exec != 0 { let _ = BlCuda.graph_destroy(dfs.graph_exec) }
+    for p in dfs.allocs { let _ = BlCuda.free(p) }
+}
+
+// Commit n_toks (1..8) accepted target hidden taps [n_toks, 4, 2304] into all 5 DFlash2 KV rings at pos0.
+pub fn commit_dflash_context(df: DFlashWeights, dfs: DFlashState,
+                             taps_bf16: u64, pos0: i64, n_toks: i32) -> i32 needs { BlCuda } {
+    if n_toks <= 0 { return 0 }
+    let rc1 = BlCuda.df_linear(taps_bf16, n_toks, 4 * H, df.fc, df.fc_sc, H, dfs.d_ctx_fc, 0)
+    if rc1 != 0 { return rc1 }
+    let rc2 = BlCuda.df_rmsnorm(dfs.d_ctx_fc, df.hidden_norm, n_toks, H, dfs.d_ctx_h)
+    if rc2 != 0 { return rc2 }
+
+    let q_elem_bytes: u64 = if df.dense_fp8 { 1 } else { 2 }
+    let kv_w_off = DF_Q_DIM.to_u64() * H.to_u64() * q_elem_bytes
+    let kv_sc_off = DF_Q_DIM.to_u64() * 4
+
+    for l in 0..DF_LAYERS.to_u64() {
+        let lay = df.layers[l]
+        let kv_w = lay.qkv + kv_w_off
+        let kv_sc = if lay.qkv_sc != 0 { lay.qkv_sc + kv_sc_off } else { 0 }
+        let rc3 = BlCuda.df_linear(dfs.d_ctx_h, n_toks, H, kv_w, kv_sc, 2 * DF_KV_DIM, dfs.d_ctx_kv, 0)
+        if rc3 != 0 { return rc3 }
+        let rc4 = BlCuda.df_ctx_kv_write(dfs.d_ctx_kv, lay.k_norm, pos0, n_toks,
+                                         dfs.k_rings[l], dfs.v_rings[l])
+        if rc4 != 0 { return rc4 }
+    }
+    0
+}
+
+// Launch the entire 5-layer parallel block-8 DFlash2 diffusion pass + raw LM head + top-16 + Markov selector!
+// 100% CUDA-Graph capturable (reads anchor from dfs.d_anchor and frontier from dfs.d_frontier).
+pub fn launch_dflash_draft(w: ModelWeights, df: DFlashWeights, dfs: DFlashState,
+                           use_embed_norm: bool, is_causal: bool) -> i32 needs { BlCuda } {
+    let en_flag: i32 = if use_embed_norm { 1 } else { 0 }
+    let causal_flag: i32 = if is_causal { 1 } else { 0 }
+    let rc0 = BlCuda.df_embed_block(w.embed, w.embed_norm, en_flag,
+                                    dfs.d_anchor, DF_MASK_ID,
+                                    df.layers[0].input_ln, DF_BLOCK,
+                                    dfs.d_x, dfs.d_n)
+    if rc0 != 0 { return rc0 }
+
+    for l in 0..DF_LAYERS.to_u64() {
+        let lay = df.layers[l]
+        // Attention sublayer with 2-tap dynamic grouped convs
+        if BlCuda.df_linear(dfs.d_n, DF_BLOCK, H, lay.attn_conv_proj, lay.attn_conv_proj_sc, DF_CONV_PROJ, dfs.d_conv_proj, 0) != 0 { return -10 }
+        if BlCuda.df_conv_prepare(dfs.d_n, dfs.d_conv_proj, lay.attn_conv_base, DF_BLOCK, dfs.d_conv_in) != 0 { return -11 }
+        if BlCuda.df_linear(dfs.d_conv_in, DF_BLOCK, H, lay.qkv, lay.qkv_sc, DF_QKV_DIM, dfs.d_qkv, 0) != 0 { return -12 }
+        if BlCuda.df_qk_norm_rope(dfs.d_qkv, lay.q_norm, lay.k_norm, dfs.d_frontier, DF_BLOCK, dfs.d_q, dfs.d_k, dfs.d_v) != 0 { return -13 }
+        if BlCuda.df_swa_attn(dfs.d_q, dfs.d_k, dfs.d_v, dfs.k_rings[l], dfs.v_rings[l], dfs.d_frontier, DF_BLOCK, causal_flag, dfs.d_attn_out) != 0 { return -14 }
+        if BlCuda.df_linear(dfs.d_attn_out, DF_BLOCK, DF_Q_DIM, lay.o_proj, lay.o_proj_sc, H, dfs.d_sub_out, 0) != 0 { return -15 }
+        if BlCuda.df_conv_finish_add_rmsnorm(dfs.d_sub_out, dfs.d_conv_proj, lay.attn_conv_base,
+                                             dfs.d_x, lay.post_attn_ln, DF_BLOCK, 0, dfs.d_n) != 0 { return -16 }
+
+        // MLP sublayer with 2-tap dynamic grouped convs
+        if BlCuda.df_linear(dfs.d_n, DF_BLOCK, H, lay.mlp_conv_proj, lay.mlp_conv_proj_sc, DF_CONV_PROJ, dfs.d_conv_proj, 0) != 0 { return -20 }
+        if BlCuda.df_conv_prepare(dfs.d_n, dfs.d_conv_proj, lay.mlp_conv_base, DF_BLOCK, dfs.d_conv_in) != 0 { return -21 }
+        if BlCuda.df_swiglu_linear(dfs.d_conv_in, DF_BLOCK, H,
+                                   lay.gate_proj, lay.gate_proj_sc,
+                                   lay.up_proj, lay.up_proj_sc, DF_INTER, dfs.d_mlp_h) != 0 { return -22 }
+        if BlCuda.df_linear(dfs.d_mlp_h, DF_BLOCK, DF_INTER, lay.down_proj, lay.down_proj_sc, H, dfs.d_sub_out, 0) != 0 { return -23 }
+
+        let is_last = (l + 1) == DF_LAYERS.to_u64()
+        let next_ln = if is_last { df.final_norm } else { df.layers[l + 1].input_ln }
+        let start_row: i32 = if is_last { 1 } else { 0 }
+        if BlCuda.df_conv_finish_add_rmsnorm(dfs.d_sub_out, dfs.d_conv_proj, lay.mlp_conv_base,
+                                             dfs.d_x, next_ln, DF_BLOCK, start_row, dfs.d_n) != 0 { return -24 }
+    }
+
+    // dfs.d_n[0..6] now holds the 7 normalized draft slot hidden states (rows 1..7 of block)
+    // Raw (uncapped!) target LM head + exact top-16 + hidden_projection + Markov candidate selector (softcap after correction!)
+    if BlCuda.head_raw(dfs.d_n, DF_SLOTS, w.unembed, w.unembed_scale, UNPADDED_VOCAB, dfs.d_logits) != 0 { return -30 }
+    if BlCuda.df_topk16(dfs.d_logits, DF_SLOTS, UNPADDED_VOCAB, dfs.d_topk_vals, dfs.d_topk_ids) != 0 { return -31 }
+    if BlCuda.df_linear(dfs.d_n, DF_SLOTS, H, df.hidden_proj, df.hidden_proj_sc, DF_RANK, 0, dfs.d_g) != 0 { return -32 }
+    BlCuda.df_select_path(dfs.d_topk_vals, dfs.d_topk_ids, dfs.d_g,
+                          df.pred_cb, df.succ_cb, dfs.d_anchor,
+                          DF_SLOTS, 30.0, dfs.d_drafts)
+}
+
+pub fn capture_dflash_graph(w: ModelWeights, df: DFlashWeights, mut dfs: DFlashState,
+                            use_embed_norm: bool, is_causal: bool) -> bool needs { BlCuda } {
+    if dfs.graph_exec != 0 {
+        let _ = BlCuda.graph_destroy(dfs.graph_exec)
+        dfs.graph_exec = 0
+    }
+    // Warm up lazy topk scratch before graph capture
+    let _ = BlCuda.upload_i64(dfs.d_anchor, [1], 1)
+    let _ = BlCuda.upload_i64(dfs.d_frontier, [1], 1)
+    let _ = launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal)
+    let _ = BlCuda.sync()
+
+    if BlCuda.graph_begin() != 0 { return false }
+    let rc = launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal)
+    let g = BlCuda.graph_end()
+    if rc != 0 || g == 0 {
+        if g != 0 { let _ = BlCuda.graph_destroy(g) }
+        return false
+    }
+    dfs.graph_exec = g
+    true
+}
+
+pub fn draft_block_8(w: ModelWeights, df: DFlashWeights, dfs: DFlashState,
+                     anchor: i64, frontier: i64, use_graph: bool,
+                     use_embed_norm: bool, is_causal: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
+    let _ = BlCuda.upload_i64(dfs.d_anchor, [anchor], 1)
+    let _ = BlCuda.upload_i64(dfs.d_frontier, [frontier], 1)
+    let rc = if use_graph && dfs.graph_exec != 0 {
+        BlCuda.graph_launch(dfs.graph_exec)
+    } else {
+        launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal)
+    }
+    if rc != 0 { fail LoadError { msg: "dflash draft step failed (rc=$rc)" } }
+    let out: Vec<i64> = Vec.filled(DF_SLOTS.to_u64(), 0)
+    if BlCuda.download_i64(mut out, dfs.d_drafts, DF_SLOTS.to_i64()) != 0 {
+        fail LoadError { msg: "download dflash drafts failed" }
+    }
+    out
+}

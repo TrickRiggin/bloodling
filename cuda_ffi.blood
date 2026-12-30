@@ -1,0 +1,128 @@
+namespace bloodling
+
+// Typed FFI bindings to Bloodling's stateless Blackwell sm_120a CUDA kernel library.
+// Blood owns all GPU pointers as opaque u64 handles — zero std.Unsafe required!
+
+pub extern service BlCuda {
+    // Lifecycle & timing
+    fn init(device_id: i32) -> i32 = "bl_init"
+    fn gpu_info(mut major: i32, mut minor: i32, mut free_bytes: u64, mut total_bytes: u64) -> i32 = "bl_gpu_info"
+    fn sync() -> i32 = "bl_sync"
+    fn timer_ns() -> u64 = "bl_timer_ns"
+
+    // Device memory
+    fn alloc(bytes: u64) -> u64 = "bl_alloc"
+    fn free(dptr: u64) -> i32 = "bl_free"
+    fn zero(dptr: u64, bytes: u64) -> i32 = "bl_zero"
+    fn fill_i64(dptr: u64, val: i64, count: i64) -> i32 = "bl_fill_i64"
+    fn copy_d2d(dst: u64, src: u64, bytes: u64) -> i32 = "bl_copy_d2d"
+    fn upload_u8(dptr: u64, @ptr src: [u8], bytes: u64) -> i32 = "bl_upload_u8"
+    fn upload_i32(dptr: u64, @ptr src: [i32], count: i64) -> i32 = "bl_upload_i32"
+    fn upload_i64(dptr: u64, @ptr src: [i64], count: i64) -> i32 = "bl_upload_i64"
+    fn upload_f32(dptr: u64, @ptr src: [f32], count: i64) -> i32 = "bl_upload_f32"
+    fn upload_u64(dptr: u64, @ptr src: [u64], count: i64) -> i32 = "bl_upload_u64"
+    fn download_f32(@ptr mut dst: [f32], dptr: u64, count: i64) -> i32 = "bl_download_f32"
+    fn download_i32(@ptr mut dst: [i32], dptr: u64, count: i64) -> i32 = "bl_download_i32"
+    fn download_i64(@ptr mut dst: [i64], dptr: u64, count: i64) -> i32 = "bl_download_i64"
+
+    // Mmap streaming (offsets parsed by Blood's safetensors reader)
+    fn mmap_open(path: std.ffi.CStr, mut out_size: u64) -> u64 = "bl_mmap_open"
+    fn mmap_close(handle: u64) -> i32 = "bl_mmap_close"
+    fn mmap_read_bytes(handle: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "bl_mmap_read_bytes"
+    fn mmap_upload_raw(handle: u64, file_offset: u64, dst_dptr: u64, bytes: u64) -> i32 = "bl_mmap_upload_raw"
+    fn mmap_upload_bf16_as_f32(handle: u64, file_offset: u64, dst_f32_dptr: u64, numel: i64) -> i32 = "bl_mmap_upload_bf16_as_f32"
+
+    // Weight transforms
+    fn bf16_to_fp8_rows(src_bf16: u64, dst_fp8: u64, dst_scale_f32: u64, rows: i32, cols: i32) -> i32 = "bl_bf16_to_fp8_rows"
+    fn compute_nvfp4_factor(amax_f32: u64, denom_f32: u64, denom_count: i32, dst_factor_f32: u64, num_experts: i32) -> i32 = "bl_compute_nvfp4_factor"
+
+    // CUDA Graph capture & replay
+    fn graph_begin() -> i32 = "bl_graph_begin"
+    fn graph_end() -> u64 = "bl_graph_end"
+    fn graph_launch(graph_exec: u64) -> i32 = "bl_graph_launch"
+    fn graph_destroy(graph_exec: u64) -> i32 = "bl_graph_destroy"
+
+    // Dense kernels
+    fn embed_norm(token_i64: u64, m: i32, embed_bf16: u64, norm_w_f32: u64, out_f32: u64) -> i32 = "bl_embed_norm"
+    fn mix(blocks_arr: u64, nblocks: i32, base_f32: u64, write_f32: u64,
+           partial_out_f32: u64, queries_f32: u64, q_count: i32, norm_w_f32: u64,
+           out_bf16: u64, out_f32: u64, tap_bf16: u64, tap_stride: i64, m: i32) -> i32 = "bl_mix"
+    fn message_gates(h_f32: u64, h_shared: i32, msg_f32: u64, g_count: i32, m: i32,
+                     w_down_bf16: u64, w_forget_f32: u64, w_gain_f32: u64,
+                     norm_w_f32: u64, out_bf16: u64, out_f32: u64) -> i32 = "bl_message_gates"
+    fn proj(xin_bf16: u64, m: i32, w_data: u64, w_scale_f32: u64, rows: i32,
+            seg_info_i32: u64, num_segs: i32, out_f32: u64) -> i32 = "bl_proj"
+    fn proj_conv(x_bf16: u64, m: i32, w_data: u64, w_scale_f32: u64,
+                 conv_w_f32: u64, conv_state_f32: u64, out_f32: u64) -> i32 = "bl_proj_conv"
+    fn router(x_bf16: u64, m: i32, w_bf16: u64, bias_f32: u64,
+              out_idx_i32: u64, out_wts_f32: u64) -> i32 = "bl_router"
+    fn head(x_bf16: u64, m: i32, w_data: u64, w_scale_f32: u64, vocab: i32,
+            out_logits_f32: u64) -> i32 = "bl_head"
+    fn head_raw(x_bf16: u64, m: i32, w_data: u64, w_scale_f32: u64, vocab: i32,
+                out_logits_f32: u64) -> i32 = "bl_head_raw"
+    fn argmax(logits_f32: u64, m: i32, vocab: i32, out_tokens_i64: u64) -> i32 = "bl_argmax"
+    fn debug_sum_f32(dptr: u64, count: i64) -> f32 = "bl_debug_sum_f32"
+    fn debug_sum_bf16(dptr: u64, count: i64) -> f32 = "bl_debug_sum_bf16"
+
+    // Speculative rollback helpers
+    fn set_spec_record(enable: i32) -> i32 = "bl_set_spec_record"
+    fn spec_save_rings(ring_k_tbl: u64, ring_v_tbl: u64, ring_kpos_tbl: u64,
+                       bak_k: u64, bak_v: u64, bak_kpos: u64, pos: i64) -> i32 = "bl_spec_save_rings"
+    fn spec_rollback(ring_k_tbl: u64, ring_v_tbl: u64, ring_kpos_tbl: u64,
+                     bak_k: u64, bak_v: u64, bak_kpos: u64,
+                     conv_k_tbl: u64, conv_v_tbl: u64,
+                     conv_attn_tbl: u64, conv_mlp_tbl: u64,
+                     pos: i64, n_commit: i32) -> i32 = "bl_spec_rollback"
+
+    // DFlash2 parallel block-8 diffusion drafter kernels
+    fn df_linear(x_bf16: u64, m: i32, k: i32, w_data: u64, w_scale_f32: u64, n: i32,
+                 out_bf16: u64, out_f32: u64) -> i32 = "bl_df_linear"
+    fn df_swiglu_linear(x_bf16: u64, m: i32, k: i32,
+                        wg_data: u64, wg_scale_f32: u64,
+                        wu_data: u64, wu_scale_f32: u64,
+                        n: i32, out_bf16: u64) -> i32 = "bl_df_swiglu_linear"
+    fn df_rmsnorm(x_bf16: u64, w_bf16: u64, m: i32, h: i32, out_bf16: u64) -> i32 = "bl_df_rmsnorm"
+    fn df_ctx_kv_write(kv_raw_bf16: u64, k_norm_w_bf16: u64, pos0: i64, n_toks: i32,
+                       k_ring_bf16: u64, v_ring_bf16: u64) -> i32 = "bl_df_ctx_kv_write"
+    fn df_embed_block(embed_bf16: u64, embed_norm_f32: u64, use_embed_norm: i32,
+                      anchor_i64_dev: u64, mask_tok: i64, ln0_w_bf16: u64, b_size: i32,
+                      x_out_bf16: u64, norm0_out_bf16: u64) -> i32 = "bl_df_embed_block"
+    fn df_conv_prepare(x_bf16: u64, proj_bf16: u64, base_kernel_bf16: u64,
+                       b_size: i32, y_out_bf16: u64) -> i32 = "bl_df_conv_prepare"
+    fn df_conv_finish_add_rmsnorm(sub_bf16: u64, proj_bf16: u64, base_kernel_bf16: u64,
+                                  res_inout_bf16: u64, norm_w_bf16: u64, b_size: i32,
+                                  norm_start_row: i32, norm_out_bf16: u64) -> i32 = "bl_df_conv_finish_add_rmsnorm"
+    fn df_qk_norm_rope(qkv_bf16: u64, q_norm_w_bf16: u64, k_norm_w_bf16: u64,
+                       frontier_i64_dev: u64, b_size: i32,
+                       q_out_bf16: u64, k_out_bf16: u64, v_out_bf16: u64) -> i32 = "bl_df_qk_norm_rope"
+    fn df_swa_attn(q_bf16: u64, k_blk_bf16: u64, v_blk_bf16: u64,
+                   k_ring_bf16: u64, v_ring_bf16: u64,
+                   frontier_i64_dev: u64, b_size: i32, is_causal: i32,
+                   out_bf16: u64) -> i32 = "bl_df_swa_attn"
+    fn df_topk16(logits_f32: u64, rows: i32, vocab: i32,
+                 out_vals_f32: u64, out_ids_i32: u64) -> i32 = "bl_df_topk16"
+    fn df_select_path(topk_vals_f32: u64, topk_ids_i32: u64,
+                      g_proj_f32: u64, pred_cb_bf16: u64, succ_cb_bf16: u64,
+                      anchor_i64_dev: u64, slots: i32, softcap: f32,
+                      out_drafts_i64: u64) -> i32 = "bl_df_select_path"
+
+    // Attention kernel (sliding ring + full attention, M=1..8 causal)
+    fn attn_decode(proj_f32: u64, m: i32, proj_rows: i32, is_full: i32,
+                   q_scale_f32: u64, r_scale_f32: u64, rel_proj_f32: u64,
+                   k_conv_f32: u64, v_conv_f32: u64,
+                   conv_k_state_f32: u64, conv_v_state_f32: u64,
+                   k_cache_bf16: u64, v_cache_bf16: u64,
+                   kpos_i64: u64, cache_rows: i32,
+                   pos_i64: u64,
+                   workspace: u64, workspace_bytes: u64,
+                   out_bf16: u64) -> i32 = "bl_attn_decode"
+
+    // MoE routed expert kernels (fmt 0 = NVFP4, fmt 1 = MXFP8)
+    fn moe_up(x_bf16: u64, m: i32, idx_i32: u64,
+              w13_data: u64, w13_scale: u64, w13_factor_f32: u64,
+              fmt: i32, out_act_bf16: u64) -> i32 = "bl_moe_up"
+    fn moe_down(act_bf16: u64, m: i32, idx_i32: u64, wts_f32: u64,
+                w2_data: u64, w2_scale: u64, w2_factor_f32: u64,
+                fmt: i32, conv_w_f32: u64, conv_state_f32: u64,
+                out_f32: u64) -> i32 = "bl_moe_down"
+}

@@ -1,0 +1,181 @@
+namespace bloodling
+
+// Inkling 2 Mini architectural constants & 48-visit looped execution planner.
+
+pub const H: i32 = 2304
+pub const HEADS: i32 = 24
+pub const KV_HEADS: i32 = 8
+pub const HEAD_DIM: i32 = 128
+pub const Q_DIM: i32 = 3072
+pub const KV_DIM: i32 = 1024
+pub const D_REL: i32 = 16
+pub const REL_EXTENT: i32 = 1024
+pub const WINDOW: i32 = 1024
+pub const RING_CAP: i32 = 1040 // >= WINDOW + 8 so M=8 verify never overwrites in-window keys on wraparound!
+pub const INTER: i32 = 1152
+pub const EXPERTS: i32 = 128
+pub const TOP_K: i32 = 8
+pub const CONV_K: i32 = 4
+pub const GATE_RANK: i32 = 64
+pub const LAYERS: i32 = 24
+pub const BLOCK_SIZE: i32 = 6
+pub const LOOP_START: i32 = 6
+pub const LOOP_END: i32 = 18
+pub const LOOP_PASSES: i32 = 3
+pub const NUM_VISITS: i32 = 48
+pub const NUM_FULL_VISITS: i32 = 8
+pub const NUM_SLIDING_VISITS: i32 = 40
+pub const VOCAB: i32 = 201024
+pub const UNPADDED_VOCAB: i32 = 200058
+pub const PROJ_ROWS_SLIDING: i32 = 8600
+pub const PROJ_ROWS_FULL: i32 = 8664
+pub const NUM_TAPS: i32 = 4
+
+pub fn is_full_layer(layer: i32) -> bool {
+    layer == 5 || layer == 11 || layer == 17 || layer == 23
+}
+
+pub fn is_loop_layer(layer: i32) -> bool {
+    layer >= LOOP_START && layer < LOOP_END
+}
+
+pub fn is_nvfp4_layer(layer: i32) -> bool {
+    layer < 20
+}
+
+pub fn proj_rows_for(is_full: bool) -> i32 {
+    if is_full { PROJ_ROWS_FULL } else { PROJ_ROWS_SLIDING }
+}
+
+pub fn num_segs_for(is_full: bool) -> i32 {
+    if is_full { 8 } else { 6 }
+}
+
+@derive(Copy)
+pub struct Visit {
+    pub visit_idx: i32
+    pub layer: i32
+    pub pass: i32
+    pub is_full: bool
+    pub is_loop: bool
+    pub has_msgs: bool
+    pub is_boundary: bool
+    pub ring_idx: i32
+    pub full_idx: i32
+    pub tap_slot: i32 // 0, 1, 2 for TAP_VISITS {5, 23, 41}; -1 otherwise
+}
+
+pub fn build_visit_plan() -> Vec<Visit> {
+    let plan: Vec<Visit> = []
+    let ring_n: i32 = 0
+    let full_n: i32 = 0
+    let v_idx: i32 = 0
+
+    // Layers 0..5 (pass 0)
+    for l in 0..6 {
+        let full = is_full_layer(l.to_i32())
+        let ri = if full { -1 } else { ring_n }
+        let fi = if full { full_n } else { -1 }
+        if full { full_n += 1 } else { ring_n += 1 }
+        let tap = if v_idx == 5 { 0 } else { -1 }
+        plan.push(Visit {
+            visit_idx: v_idx,
+            layer: l.to_i32(),
+            pass: 0,
+            is_full: full,
+            is_loop: false,
+            has_msgs: false,
+            is_boundary: (l.to_i32() % BLOCK_SIZE) == 0,
+            ring_idx: ri,
+            full_idx: fi,
+            tap_slot: tap,
+        })
+        v_idx += 1
+    }
+
+    // Core layers 6..17 looped 3 passes
+    for p in 0..3 {
+        for l in 6..18 {
+            let li = l.to_i32()
+            let pi = p.to_i32()
+            let full = is_full_layer(li)
+            let ri = if full { -1 } else { ring_n }
+            let fi = if full { full_n } else { -1 }
+            if full { full_n += 1 } else { ring_n += 1 }
+            let tap = if v_idx == 23 { 1 } else if v_idx == 41 { 2 } else { -1 }
+            plan.push(Visit {
+                visit_idx: v_idx,
+                layer: li,
+                pass: pi,
+                is_full: full,
+                is_loop: true,
+                has_msgs: pi > 0,
+                is_boundary: (li % BLOCK_SIZE) == 0,
+                ring_idx: ri,
+                full_idx: fi,
+                tap_slot: tap,
+            })
+            v_idx += 1
+        }
+    }
+
+    // Tail layers 18..23 (pass 0)
+    for l in 18..24 {
+        let li = l.to_i32()
+        let full = is_full_layer(li)
+        let ri = if full { -1 } else { ring_n }
+        let fi = if full { full_n } else { -1 }
+        if full { full_n += 1 } else { ring_n += 1 }
+        plan.push(Visit {
+            visit_idx: v_idx,
+            layer: li,
+            pass: 0,
+            is_full: full,
+            is_loop: false,
+            has_msgs: false,
+            is_boundary: (li % BLOCK_SIZE) == 0,
+            ring_idx: ri,
+            full_idx: fi,
+            tap_slot: -1,
+        })
+        v_idx += 1
+    }
+
+    plan
+}
+
+pub fn seg_layout(is_full: bool, single_input: bool) -> Vec<i32> {
+    // SEG_ROWS: q(3072), gate(3072), rel(384), sink(24), k(1024), v(1024), k_dyn(32), v_dyn(32)
+    let rows: Vec<i32> = [3072, 3072, 384, 24, 1024, 1024, 32, 32]
+    let inps: Vec<i32> = [0, 0, 0, 0, 1, 2, 1, 2]
+    let n = num_segs_for(is_full).to_u64()
+    let out: Vec<i32> = []
+    let cur: i32 = 0
+    for s in 0..n {
+        let next = cur + rows[s]
+        out.push(cur)
+        out.push(next)
+        out.push(if single_input { 0 } else { inps[s] })
+        cur = next
+    }
+    out
+}
+
+test "visit plan invariants" {
+    let plan = build_visit_plan()
+    assert plan.len() == 48
+    assert plan[0].layer == 0
+    assert plan[5].is_full
+    assert plan[5].tap_slot == 0
+    assert plan[6].layer == 6
+    assert plan[6].pass == 0
+    assert !plan[6].has_msgs
+    assert plan[18].layer == 6
+    assert plan[18].pass == 1
+    assert plan[18].has_msgs
+    assert plan[23].tap_slot == 1
+    assert plan[41].tap_slot == 2
+    assert plan[47].layer == 23
+    assert plan[47].is_full
+    assert plan[47].full_idx == 7
+}

@@ -1,0 +1,498 @@
+namespace bloodling
+
+// Bloodling CLI — native Blood 0.0.26 + Blackwell CUDA 13.4 inference engine for Inkling 2 Mini.
+
+priv fn parse_i64_list(s: str) -> Vec<i64> fails { ParseError } {
+    let out: Vec<i64> = []
+    let parts = s.trim().split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            let v = std.num.parse_i64(t) catch {
+                _ => fail ParseError { msg: "bad int in list: $t" }
+            }
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn cmd_info(model_dir: str) -> u8 needs { std.sys.Stdio, BlCuda } fails { std.sys.IoError, ParseError } {
+    let major: i32 = 0
+    let minor: i32 = 0
+    let free_b: u64 = 0
+    let total_b: u64 = 0
+    let _ = BlCuda.gpu_info(mut major, mut minor, mut free_b, mut total_b)
+    let free_mib = free_b / (1024 * 1024)
+    let total_mib = total_b / (1024 * 1024)
+    std.sys.Stdio.write_out("Bloodling (Blood 0.0.26 + CUDA 13.4)\n")?
+    std.sys.Stdio.write_out("GPU: sm_${major}${minor} | free=${free_mib} MiB / total=${total_mib} MiB\n")?
+
+    let sf = open_safetensors("$model_dir/model-00001-of-00001.safetensors")?
+    let fgb = sf.file_size / (1024 * 1024)
+    std.sys.Stdio.write_out("Safetensors parsed natively in Blood: ${sf.tensors.len()} tensors (${fgb} MiB)\n")?
+    let plan = build_visit_plan()
+    std.sys.Stdio.write_out("Visit plan: ${plan.len()} visits (40 sliding + 8 full, taps at 5/23/41/48)\n")?
+    let _ = BlCuda.mmap_close(sf.mmap_handle)
+    0
+}
+
+// Prefill a token sequence using M=8 chunks + M=1 tail, returning last token's greedy next token.
+priv fn prefill_prompt(w: ModelWeights, st: KvState, b1: WorkBufs, b8: WorkBufs, plan: Vec<Visit>,
+                       prompt: Vec<i64>) -> i64 needs { BlCuda } fails { LoadError } {
+    let pos: i64 = 0
+    let n = prompt.len().to_i64()
+    let last_next: i64 = 0
+    while pos + 8 <= n {
+        let chunk: Vec<i64> = []
+        for k in 0..8 { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
+        let out = step_tokens(w, st, b8, plan, chunk, pos, false)?
+        last_next = out[7]
+        pos += 8
+    }
+    while pos < n {
+        let tok: Vec<i64> = [prompt[pos.to_u64()]]
+        let out = step_tokens(w, st, b1, plan, tok, pos, false)?
+        last_next = out[0]
+        pos += 1
+    }
+    last_next
+}
+
+// Prefill prompt AND commit every target tap chunk into DFlash2's 5-layer context KV rings!
+priv fn prefill_prompt_with_dflash(w: ModelWeights, st: KvState, b1: WorkBufs, b8: WorkBufs,
+                                   plan: Vec<Visit>, df: DFlashWeights, dfs: DFlashState,
+                                   prompt: Vec<i64>) -> i64 needs { BlCuda } fails { LoadError } {
+    let pos: i64 = 0
+    let n = prompt.len().to_i64()
+    let last_next: i64 = 0
+    while pos + 8 <= n {
+        let chunk: Vec<i64> = []
+        for k in 0..8 { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
+        let out = step_tokens(w, st, b8, plan, chunk, pos, false)?
+        if commit_dflash_context(df, dfs, b8.d_taps, pos, 8) != 0 {
+            fail LoadError { msg: "commit_dflash_context M=8 failed" }
+        }
+        last_next = out[7]
+        pos += 8
+    }
+    while pos < n {
+        let tok: Vec<i64> = [prompt[pos.to_u64()]]
+        let out = step_tokens(w, st, b1, plan, tok, pos, false)?
+        if commit_dflash_context(df, dfs, b1.d_taps, pos, 1) != 0 {
+            fail LoadError { msg: "commit_dflash_context M=1 failed" }
+        }
+        last_next = out[0]
+        pos += 1
+    }
+    last_next
+}
+
+// Phase 2: Lossless DFlash2 parallel block-8 speculative decoding + exact M=1 parity proof + benchmark!
+priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
+                 dense_fp8: bool, use_embed_norm: bool, is_causal: bool) -> u8
+    needs { std.sys.Stdio, BlCuda }
+    fails { std.sys.IoError, LoadError, ParseError }
+{
+    let prompt = parse_i64_list(prompt_csv)?
+    let plan = build_visit_plan()
+
+    let t0 = BlCuda.timer_ns()
+    let w = load_inkling_weights(model_dir, dense_fp8)?
+    let df = load_dflash_weights(dflash_dir, dense_fp8)?
+    let t1 = BlCuda.timer_ns()
+    let load_ms = (t1 - t0) / 1000000
+    let tot_mib = (w.total_vram_bytes + df.total_vram_bytes) / (1024 * 1024)
+    let df_mib = df.total_vram_bytes / (1024 * 1024)
+    std.sys.Stdio.write_out("Loaded Inkling-2-Mini + DFlash2 (dense_fp8=$dense_fp8): ${tot_mib} MiB (drafter=${df_mib} MiB) in ${load_ms} ms\n")?
+
+    let st = create_kv_state(4096)?
+    let b1 = create_work_bufs(1, plan)?
+    let b8 = create_work_bufs(8, plan)?
+    let dfs = create_dflash_state()?
+
+    // Warm up lazy scratch + capture all 3 CUDA Graphs (M=1 baseline, M=8 spec verify, DFlash2 block-8 draft!)
+    let _ = prefill_prompt_with_dflash(w, st, b1, b8, plan, df, dfs, prompt)?
+    let g1_ok = capture_decode_graph(w, st, mut b1, plan)
+    let g8_ok = capture_spec_verify_graph(w, st, mut b8, plan)
+    let gdf_ok = capture_dflash_graph(w, df, mut dfs, use_embed_norm, is_causal)
+    std.sys.Stdio.write_out("GRAPHS: M1=$g1_ok M8_VERIFY=$g8_ok DFLASH2=$gdf_ok (embed_norm=$use_embed_norm causal=$is_causal)\n")?
+
+    // 1. Baseline plain M=1 greedy decode (CUDA Graph) for exact reference & baseline tok/s
+    reset_kv_state(st)
+    let seed1 = prefill_prompt(w, st, b1, b8, plan, prompt)?
+    let base_gen: Vec<i64> = [seed1]
+    let cur1 = seed1
+    let pos1 = prompt.len().to_i64()
+    let tb0 = BlCuda.timer_ns()
+    for _ in 0..steps.to_u64() {
+        let o1 = step_tokens(w, st, b1, plan, [cur1], pos1, g1_ok)?
+        cur1 = o1[0]
+        base_gen.push(cur1)
+        pos1 += 1
+    }
+    let tb1 = BlCuda.timer_ns()
+    let base_ms = (tb1 - tb0).to_f64() / 1000000.0
+    let base_tps = (steps.to_f64() * 1000.0) / base_ms
+    std.sys.Stdio.write_out("BASELINE_M1: $steps tok in ${base_ms} ms (${base_tps} tok/s)\n")?
+
+    // 2. Speculative DFlash2 block-8 decode (exact lossless greedy verification!)
+    reset_kv_state(st)
+    reset_dflash_state(dfs)
+    let anchor = prefill_prompt_with_dflash(w, st, b1, b8, plan, df, dfs, prompt)?
+    let spec_gen: Vec<i64> = [anchor]
+    let spos = prompt.len().to_i64()
+    let produced: i32 = 0
+    let rounds: i32 = 0
+    let total_accepted_drafts: i32 = 0
+    let draft_ns: u64 = 0
+    let verify_ns: u64 = 0
+    let commit_ns: u64 = 0
+
+    let ts0 = BlCuda.timer_ns()
+    while produced < steps {
+        let td0 = BlCuda.timer_ns()
+        let drafts = draft_block_8(w, df, dfs, anchor, spos, gdf_ok, use_embed_norm, is_causal)?
+        let td1 = BlCuda.timer_ns()
+        draft_ns += (td1 - td0)
+
+        let blk: Vec<i64> = [anchor, drafts[0], drafts[1], drafts[2], drafts[3], drafts[4], drafts[5], drafts[6]]
+        let tv0 = BlCuda.timer_ns()
+        let tnext = spec_verify_block8(w, st, b8, plan, blk, spos, g8_ok)?
+        let tv1 = BlCuda.timer_ns()
+        verify_ns += (tv1 - tv0)
+
+        let accepted: i32 = 0
+        while accepted < 7 && tnext[accepted.to_u64()] == drafts[accepted.to_u64()] {
+            accepted += 1
+        }
+        let n_commit = accepted + 1
+        total_accepted_drafts += accepted
+        rounds += 1
+
+        // Emit accepted draft tokens + bonus/correction token from target
+        for k in 0..accepted.to_u64() {
+            if produced < steps {
+                spec_gen.push(drafts[k])
+                produced += 1
+            }
+        }
+        let next_anchor = tnext[accepted.to_u64()]
+        if produced < steps {
+            spec_gen.push(next_anchor)
+            produced += 1
+        }
+
+        // Exact rollback of target KV/conv state + commit accepted taps to DFlash2 context rings
+        let tc0 = BlCuda.timer_ns()
+        spec_rollback_to(st, spos, n_commit)?
+        if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 {
+            fail LoadError { msg: "commit_dflash_context post-verify failed" }
+        }
+        let _ = BlCuda.sync()
+        let tc1 = BlCuda.timer_ns()
+        commit_ns += (tc1 - tc0)
+
+        spos += n_commit.to_i64()
+        anchor = next_anchor
+    }
+    let ts1 = BlCuda.timer_ns()
+
+    let spec_ms = (ts1 - ts0).to_f64() / 1000000.0
+    let spec_tps = (produced.to_f64() * 1000.0) / spec_ms
+    let speedup = spec_tps / base_tps
+    let mean_toks_per_step = (total_accepted_drafts + rounds).to_f64() / rounds.to_f64()
+    let d_ms = draft_ns.to_f64() / 1000000.0 / rounds.to_f64()
+    let v_ms = verify_ns.to_f64() / 1000000.0 / rounds.to_f64()
+    let c_ms = commit_ns.to_f64() / 1000000.0 / rounds.to_f64()
+
+    // 3. Bit-exact token-by-token lossless verification against baseline M=1!
+    let mismatches: i32 = 0
+    let cmp_len = base_gen.len()
+    for i in 0..cmp_len {
+        if spec_gen[i] != base_gen[i] {
+            mismatches += 1
+            if mismatches <= 5 {
+                std.sys.Stdio.write_out("  MISMATCH at idx $i: spec=${spec_gen[i]} base=${base_gen[i]}\n")?
+            }
+        }
+    }
+
+    let csv = ""
+    for i in 0..spec_gen.len() {
+        if i > 0 { csv.push(",") }
+        csv.push("${spec_gen[i]}")
+    }
+    std.sys.Stdio.write_out("GREEDY_TOKENS=$csv\n")?
+    std.sys.Stdio.write_out("SPEC_LOSSLESS_MISMATCHES=$mismatches/$cmp_len\n")?
+    std.sys.Stdio.write_out("SPEC_DFLASH2: $produced tok in ${spec_ms} ms (${spec_tps} tok/s | ${speedup}x vs M1)\n")?
+    std.sys.Stdio.write_out("SPEC_STATS: rounds=$rounds mean_accept=${mean_toks_per_step} tok/step (draft=${d_ms} ms, verify=${v_ms} ms, commit=${c_ms} ms)\n")?
+
+    free_dflash_state(dfs)
+    free_dflash_weights(df)
+    free_work_bufs(b8)
+    free_work_bufs(b1)
+    free_kv_state(st)
+    free_weights(w)
+    if mismatches == 0 { 0 } else { 1 }
+}
+
+// Run greedy generation + optional M=8 vs 8xM=1 parity test on a comma-separated prompt token list.
+priv fn cmd_verify_tokens(model_dir: str, prompt_csv: str, steps: i32, dense_fp8: bool) -> u8
+    needs { std.sys.Stdio, BlCuda }
+    fails { std.sys.IoError, LoadError, ParseError }
+{
+    let prompt = parse_i64_list(prompt_csv)?
+    let plan = build_visit_plan()
+
+    let t0 = BlCuda.timer_ns()
+    let w = load_inkling_weights(model_dir, dense_fp8)?
+    let t1 = BlCuda.timer_ns()
+    let load_ms = (t1 - t0) / 1000000
+    let vram_mib = w.total_vram_bytes / (1024 * 1024)
+    std.sys.Stdio.write_out("Loaded Inkling-2-Mini (dense_fp8=$dense_fp8): ${vram_mib} MiB in ${load_ms} ms\n")?
+
+    let st = create_kv_state(4096)?
+    let b1 = create_work_bufs(1, plan)?
+    let b8 = create_work_bufs(8, plan)?
+
+    // 1. Prefill prompt + greedy decode for `steps` tokens
+    let first_tok = prefill_prompt(w, st, b1, b8, plan, prompt)?
+    let gen: Vec<i64> = [first_tok]
+    let cur = first_tok
+    let pos = prompt.len().to_i64()
+
+    // Download prefill last-token top logit for verification
+    let logits_buf: Vec<f32> = Vec.filled(UNPADDED_VOCAB.to_u64(), 0.0)
+    let _ = BlCuda.download_f32(mut logits_buf, b1.d_logits, UNPADDED_VOCAB.to_i64())
+    let first_logit = logits_buf[first_tok.to_u64()]
+    std.sys.Stdio.write_out("PREFILL_TOP1=$first_tok LOGIT=$first_logit\n")?
+
+    // Capture CUDA graph for M=1 decode (after 1 eager step to warm caches)
+    for step_i in 0..steps.to_u64() {
+        let out = step_tokens(w, st, b1, plan, [cur], pos, false)?
+        cur = out[0]
+        gen.push(cur)
+        pos += 1
+    }
+
+    // Print generated token IDs as CSV
+    let csv = ""
+    for i in 0..gen.len() {
+        if i > 0 { csv.push(",") }
+        csv.push("${gen[i]}")
+    }
+    std.sys.Stdio.write_out("GREEDY_TOKENS=$csv\n")?
+
+    // 2. Verify M=8 single-call block verification matches 8xM=1 sequential decode identically!
+    if gen.len() >= 9 {
+        reset_kv_state(st)
+        let _ = prefill_prompt(w, st, b1, b8, plan, prompt)?
+        let blk_in: Vec<i64> = []
+        for k in 0..8 { blk_in.push(gen[k]) }
+        let blk_out = step_tokens(w, st, b8, plan, blk_in, prompt.len().to_i64(), false)?
+        let mismatches: i32 = 0
+        for k in 0..8 {
+            if blk_out[k] != gen[k + 1] { mismatches += 1 }
+        }
+        std.sys.Stdio.write_out("SPEC_M8_PARITY_MISMATCHES=$mismatches/8\n")?
+    }
+
+    // 3. Timed M=1 decode benchmark (eager vs CUDA graph!)
+    reset_kv_state(st)
+    let seed = prefill_prompt(w, st, b1, b8, plan, prompt)?
+    let bpos = prompt.len().to_i64()
+
+    // Eager timing (32 tokens)
+    let t_e0 = BlCuda.timer_ns()
+    let cur_e = seed
+    for _ in 0..32 {
+        let o = step_tokens(w, st, b1, plan, [cur_e], bpos, false)?
+        cur_e = o[0]
+        bpos += 1
+    }
+    let t_e1 = BlCuda.timer_ns()
+    let eager_ms = (t_e1 - t_e0).to_f64() / 1000000.0
+    let eager_tps = 32000.0 / eager_ms
+    std.sys.Stdio.write_out("BENCH_EAGER_M1: 32 tok in ${eager_ms} ms (${eager_tps} tok/s)\n")?
+
+    // CUDA Graph capture + replay timing (64 tokens)
+    // Capture graph on a fresh dummy state, then reset and replay!
+    let captured = capture_decode_graph(w, st, mut b1, plan)
+    std.sys.Stdio.write_out("CUDA_GRAPH_CAPTURED=$captured\n")?
+    if captured {
+        reset_kv_state(st)
+        let seed_g = prefill_prompt(w, st, b1, b8, plan, prompt)?
+        let gpos = prompt.len().to_i64()
+        let cur_g = seed_g
+        // Warmup 4 tokens
+        for _ in 0..4 {
+            let o = step_tokens(w, st, b1, plan, [cur_g], gpos, true)?
+            cur_g = o[0]
+            gpos += 1
+        }
+        let t_g0 = BlCuda.timer_ns()
+        for _ in 0..64 {
+            let o = step_tokens(w, st, b1, plan, [cur_g], gpos, true)?
+            cur_g = o[0]
+            gpos += 1
+        }
+        let t_g1 = BlCuda.timer_ns()
+        let graph_ms = (t_g1 - t_g0).to_f64() / 1000000.0
+        let graph_tps = 64000.0 / graph_ms
+        std.sys.Stdio.write_out("BENCH_GRAPH_M1: 64 tok in ${graph_ms} ms (${graph_tps} tok/s)\n")?
+    }
+
+    // Also capture & benchmark M=8 speculative verify graph (16 calls = 128 verified tokens!)
+    let captured8 = capture_decode_graph(w, st, mut b8, plan)
+    std.sys.Stdio.write_out("CUDA_GRAPH_M8_CAPTURED=$captured8\n")?
+    if captured8 {
+        reset_kv_state(st)
+        let seed8 = prefill_prompt(w, st, b1, b8, plan, prompt)?
+        let p8 = prompt.len().to_i64()
+        let blk8: Vec<i64> = [seed8, seed8, seed8, seed8, seed8, seed8, seed8, seed8]
+        // Warmup 2 calls
+        for _ in 0..2 {
+            let o8 = step_tokens(w, st, b8, plan, blk8, p8, true)?
+            blk8 = o8
+            p8 += 8
+        }
+        let t8_0 = BlCuda.timer_ns()
+        for _ in 0..16 {
+            let o8 = step_tokens(w, st, b8, plan, blk8, p8, true)?
+            blk8 = o8
+            p8 += 8
+        }
+        let t8_1 = BlCuda.timer_ns()
+        let g8_ms = (t8_1 - t8_0).to_f64() / 1000000.0
+        let step8_ms = g8_ms / 16.0
+        let eff_tps = 128000.0 / g8_ms
+        std.sys.Stdio.write_out("BENCH_GRAPH_M8: 16 steps (128 tok) in ${g8_ms} ms (${step8_ms} ms/step, ceiling=${eff_tps} tok/s)\n")?
+    }
+
+    free_work_bufs(b8)
+    free_work_bufs(b1)
+    free_kv_state(st)
+    free_weights(w)
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
+    provide { std.sys.Host } {
+        provide { BlCuda } {
+            if BlCuda.init(0) != 0 {
+                std.sys.Stdio.write_out("error: bl_init(0) failed\n")?
+                return 1
+            }
+            let args = std.os.args()
+            if args.len() == 0 || args[0] == "info" {
+                let mdir = if args.len() > 1 { args[1] } else { "/home/austi/models/hf/Inkling-2-Mini" }
+                return cmd_info(mdir)?
+            }
+            if args[0] == "trace" {
+                let mdir = if args.len() > 1 { args[1] } else { "/home/austi/models/hf/Inkling-2-Mini" }
+                let fp8 = if args.len() > 2 { args[2] != "bf16" } else { true }
+                let plan = build_visit_plan()
+                let w = load_inkling_weights(mdir, fp8)?
+                let st = create_kv_state(128)?
+                let b1 = create_work_bufs(1, plan)?
+                let _ = BlCuda.upload_i64(b1.d_tokens, [200002], 1)
+                let _ = BlCuda.upload_i64(b1.d_pos, [0], 1)
+                let _ = BlCuda.embed_norm(b1.d_tokens, 1, w.embed, w.embed_norm, b1.b0)
+                let s0 = BlCuda.debug_sum_f32(b1.b0, H.to_i64())
+                std.sys.Stdio.write_out("embed=$s0\n")?
+                let slab_f32_bytes = H.to_u64() * 4
+                for vi in 0..NUM_VISITS.to_u64() {
+                    let v = plan[vi]
+                    let l = v.layer
+                    let p = v.pass
+                    let layer = w.layers[l.to_u64()]
+                    let hid_dst = if l == 0 { b1.b0 } else if l == 6 { b1.b1 } else if l == 12 { if p == 0 { b1.b2_0 } else if p == 1 { b1.b2_1 } else { b1.b2_2 } } else if l == 18 { b1.e_2 } else { b1.hid }
+                    let base_ptr: u64 = if vi == 0 { b1.b0 } else if l == LOOP_START && p > 0 { b1.b1 } else { b1.part }
+                    let write_ptr: u64 = if vi == 0 || (l == LOOP_START && p > 0) { 0 } else { b1.y2 }
+                    if v.has_msgs {
+                        let loop_i = (l - LOOP_START).to_u64()
+                        let prev_e = if p - 1 == 0 { b1.e_0 } else if p - 1 == 1 { b1.e_1 } else { b1.e_2 }
+                        let src_base = if loop_i == 0 { b1.part } else { prev_e }
+                        let src_write = if loop_i == 0 { b1.y2 } else { 0 }
+                        let msg_part = if loop_i == 0 { prev_e } else { 0 }
+                        let msg_blk = if p == 1 { b1.blk_msg_p1 } else { b1.blk_msg_p2 }
+                        let mq_ptr = w.message_queries + loop_i * 4 * H.to_u64() * 4
+                        let _ = BlCuda.mix(msg_blk, 1, src_base, src_write, msg_part, mq_ptr, 4, 0, 0, b1.msgs, 0, 0, 1)
+                    }
+                    let partial_out = if hid_dst != base_ptr { hid_dst } else { 0 }
+                    let attn_q = if l > 0 { layer.attn_query } else { 0 }
+                    let attn_q_cnt = if l > 0 { layer.attn_query_q } else { 1 }
+                    if v.has_msgs {
+                        let _ = BlCuda.mix(b1.blk_tables_attn[vi], b1.blk_counts_attn[vi], base_ptr, write_ptr, partial_out, attn_q, attn_q_cnt, 0, 0, b1.mixf, 0, 0, 1)
+                        let hs: i32 = if v.is_full { 0 } else { 1 }
+                        let _ = BlCuda.message_gates(b1.mixf, hs, b1.msgs, 3, 1, layer.qkv_gate_down, layer.qkv_gate_forget, layer.qkv_gate_gain, layer.attn_norm3, b1.xin, 0)
+                    } else {
+                        let _ = BlCuda.mix(b1.blk_tables_attn[vi], b1.blk_counts_attn[vi], base_ptr, write_ptr, partial_out, attn_q, attn_q_cnt, layer.attn_norm3, b1.xin, 0, 0, 0, 1)
+                    }
+                    let s_xin = BlCuda.debug_sum_bf16(b1.xin, H.to_i64())
+                    let single_in = !v.is_full && !v.has_msgs
+                    let seg_ptr = if v.is_full { b1.seg_full } else if single_in { b1.seg_sliding_single } else { b1.seg_sliding_multi }
+                    let r_proj = proj_rows_for(v.is_full)
+                    let _ = BlCuda.proj(b1.xin, 1, layer.wproj, layer.wproj_scale, r_proj, seg_ptr, num_segs_for(v.is_full), b1.proj_full)
+                    let s_proj = BlCuda.debug_sum_f32(b1.proj_full, r_proj.to_i64())
+                    let is_full_i: i32 = if v.is_full { 1 } else { 0 }
+                    let kc = if v.is_full { st.k_full[v.full_idx.to_u64()] } else { st.k_rings[v.ring_idx.to_u64()] }
+                    let vc = if v.is_full { st.v_full[v.full_idx.to_u64()] } else { st.v_rings[v.ring_idx.to_u64()] }
+                    let kpos = if v.is_full { 0 } else { st.ring_kpos[v.ring_idx.to_u64()] }
+                    let crows = if v.is_full { st.max_ctx } else { WINDOW }
+                    let _ = BlCuda.attn_decode(b1.proj_full, 1, r_proj, is_full_i, layer.q_scale, layer.r_scale, layer.rel_proj, layer.k_conv, layer.v_conv, st.conv_k[vi], st.conv_v[vi], kc, vc, kpos, crows, b1.d_pos, 0, 0, b1.attn_out)
+                    let s_attn = BlCuda.debug_sum_bf16(b1.attn_out, Q_DIM.to_i64())
+                    let _ = BlCuda.proj_conv(b1.attn_out, 1, layer.wo, layer.wo_scale, layer.attn_conv, st.conv_attn[vi], b1.y)
+                    let s_y = BlCuda.debug_sum_f32(b1.y, H.to_i64())
+                    let mbase: u64 = if v.is_boundary { 0 } else { hid_dst }
+                    if v.has_msgs {
+                        let _ = BlCuda.mix(b1.blk_tables_mlp[vi], b1.blk_counts_mlp[vi], mbase, b1.y, b1.part, layer.mlp_query, 1, 0, 0, b1.mixm, 0, 0, 1)
+                        let _ = BlCuda.message_gates(b1.mixm, 0, b1.msgs + 3 * slab_f32_bytes, 1, 1, layer.mlp_gate_down, layer.mlp_gate_forget, layer.mlp_gate_gain, layer.mlp_norm, b1.xm, 0)
+                    } else {
+                        let _ = BlCuda.mix(b1.blk_tables_mlp[vi], b1.blk_counts_mlp[vi], mbase, b1.y, b1.part, layer.mlp_query, 1, layer.mlp_norm, b1.xm, 0, 0, 0, 1)
+                    }
+                    let s_xm = BlCuda.debug_sum_bf16(b1.xm, H.to_i64())
+                    let _ = BlCuda.router(b1.xm, 1, layer.router_w, layer.router_bias, b1.idx, b1.wts)
+                    let _ = BlCuda.moe_up(b1.xm, 1, b1.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b1.act)
+                    let _ = BlCuda.moe_down(b1.act, 1, b1.idx, b1.wts, layer.w2, layer.w2_scale, layer.w2_factor, layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b1.y2)
+                    let s_y2 = BlCuda.debug_sum_f32(b1.y2, H.to_i64())
+                    std.sys.Stdio.write_out("v=$vi l=$l p=$p xin=$s_xin proj=$s_proj attn=$s_attn y=$s_y xm=$s_xm y2=$s_y2\n")?
+                }
+                free_work_bufs(b1); free_kv_state(st); free_weights(w)
+                return 0
+            }
+            if args[0] == "verify" {
+                if args.len() < 3 {
+                    std.sys.Stdio.write_out("usage: bloodling verify <model_dir> <prompt_csv> [steps] [fp8|bf16]\n")?
+                    return 2
+                }
+                let mdir = args[1]
+                let csv = args[2]
+                let steps: i32 = if args.len() > 3 {
+                    (std.num.parse_i64(args[3]) catch { _ => 32 }).to_i32()
+                } else { 32 }
+                let fp8 = if args.len() > 4 { args[4] != "bf16" } else { true }
+                return cmd_verify_tokens(mdir, csv, steps, fp8)?
+            }
+            if args[0] == "spec" {
+                if args.len() < 4 {
+                    std.sys.Stdio.write_out("usage: bloodling spec <model_dir> <dflash_dir> <prompt_csv> [steps] [fp8|bf16] [embed_norm:1|0] [causal:0|1]\n")?
+                    return 2
+                }
+                let mdir = args[1]
+                let ddir = args[2]
+                let csv = args[3]
+                let steps: i32 = if args.len() > 4 {
+                    (std.num.parse_i64(args[4]) catch { _ => 64 }).to_i32()
+                } else { 64 }
+                let fp8 = if args.len() > 5 { args[5] != "bf16" } else { true }
+                let use_en = if args.len() > 6 { args[6] != "0" } else { true }
+                let is_c = if args.len() > 7 { args[7] == "1" } else { false }
+                return cmd_spec(mdir, ddir, csv, steps, fp8, use_en, is_c)?
+            }
+            std.sys.Stdio.write_out("usage: bloodling [info | verify | spec]\n")?
+            1
+        }
+    }
+}

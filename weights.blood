@@ -1,0 +1,407 @@
+namespace bloodling
+
+// Blood-driven Inkling 2 Mini weight loader.
+// Blood resolves every tensor name from its own safetensors index, allocates GPU memory via BlCuda,
+// streams raw weight bytes directly from mmap -> VRAM, and performs FP8 / NVFP4 factor prep on GPU.
+
+pub struct LoadError {
+    pub msg: str
+}
+
+@derive(Copy)
+pub struct LayerWeights {
+    pub idx: i32
+    pub is_full: bool
+    pub is_loop: bool
+    pub expert_fmt: i32   // 0 = NVFP4, 1 = MXFP8
+
+    // Norms (FP32)
+    pub attn_norm3: u64   // [3, H] FP32
+    pub mlp_norm: u64     // [H] FP32
+
+    // Attention projections (BF16 or FP8 if scale != 0)
+    pub wproj: u64        // [R, H]
+    pub wproj_scale: u64  // [R] FP32 or 0
+    pub wo: u64           // [H, 3072]
+    pub wo_scale: u64     // [H] FP32 or 0
+
+    // Attention auxiliary params (FP32)
+    pub q_scale: u64      // [24, 128]
+    pub r_scale: u64      // [24, 16]
+    pub rel_proj: u64     // [16, 1024]
+    pub k_conv: u64       // [4, 1024] full or [1024, 4] sliding
+    pub v_conv: u64
+    pub attn_conv: u64    // [H, 4]
+    pub mlp_conv: u64     // [H, 4]
+
+    // Attention-residual queries (FP32)
+    pub attn_query: u64   // [Q, H] or 0 for layer 0
+    pub attn_query_q: i32 // 3 for full, 1 for sliding
+    pub mlp_query: u64    // [1, H]
+
+    // Loop cross-pass controllers (layers 6..17 only, else 0)
+    pub qkv_gate_down: u64   // [3, 64, 4608] BF16
+    pub qkv_gate_forget: u64 // [3, H, 64] FP32
+    pub qkv_gate_gain: u64   // [3, H, 64] FP32
+    pub mlp_gate_down: u64   // [1, 64, 4608] BF16
+    pub mlp_gate_forget: u64 // [1, H, 64] FP32
+    pub mlp_gate_gain: u64   // [1, H, 64] FP32
+
+    // Router
+    pub router_w: u64     // [128, H] BF16
+    pub router_bias: u64  // [128] FP32
+
+    // Routed experts
+    pub w13: u64
+    pub w13_scale: u64
+    pub w13_factor: u64   // [128] FP32 (NVFP4) or 0 (MXFP8)
+    pub w2: u64
+    pub w2_scale: u64
+    pub w2_factor: u64
+}
+
+pub struct ModelWeights {
+    pub dense_fp8: bool
+    pub total_vram_bytes: u64
+    pub layers: Vec<LayerWeights>
+    pub message_queries: u64 // [12, 4, H] FP32
+    pub embed: u64           // [201024, H] BF16
+    pub embed_norm: u64      // [H] FP32
+    pub final_query: u64     // [1, H] FP32
+    pub final_norm: u64      // [H] FP32
+    pub unembed: u64         // [UNPADDED_VOCAB, H] BF16 or FP8
+    pub unembed_scale: u64   // [UNPADDED_VOCAB] FP32 or 0
+    pub allocs: Vec<u64>
+}
+
+pub fn gpu_alloc(mut allocs: Vec<u64>, mut total: u64, bytes: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let p = BlCuda.alloc(bytes)
+    if p == 0 {
+        fail LoadError { msg: "GPU OOM allocating $bytes bytes" }
+    }
+    allocs.push(p)
+    total += bytes
+    p
+}
+
+pub fn lookup_tensor(sf: SafetensorsFile, name: str) -> TensorMeta fails { LoadError } {
+    sf.tensors.get(name) catch {
+        _ => fail LoadError { msg: "missing tensor: $name" }
+    }
+}
+
+pub fn upload_raw_tensor(sf: SafetensorsFile, name: str, mut allocs: Vec<u64>, mut total: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let meta = lookup_tensor(sf, name)?
+    let bytes = tensor_bytes(meta)
+    let dptr = gpu_alloc(mut allocs, mut total, bytes)?
+    let rc = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + meta.off_start, dptr, bytes)
+    if rc != 0 { fail LoadError { msg: "mmap_upload_raw failed for $name (rc=$rc)" } }
+    dptr
+}
+
+priv fn upload_f32_tensor(sf: SafetensorsFile, name: str, mut allocs: Vec<u64>, mut total: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let meta = lookup_tensor(sf, name)?
+    let numel = tensor_numel(meta)
+    let bytes = numel.to_u64() * 4
+    let dptr = gpu_alloc(mut allocs, mut total, bytes)?
+    if meta.dtype == "F32" {
+        let rc = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + meta.off_start, dptr, bytes)
+        if rc != 0 { fail LoadError { msg: "upload F32 failed for $name (rc=$rc)" } }
+    } else if meta.dtype == "BF16" {
+        let rc = BlCuda.mmap_upload_bf16_as_f32(sf.mmap_handle, sf.data_base + meta.off_start, dptr, numel)
+        if rc != 0 { fail LoadError { msg: "upload BF16->F32 failed for $name (rc=$rc)" } }
+    } else {
+        fail LoadError { msg: "unexpected dtype ${meta.dtype} for $name" }
+    }
+    dptr
+}
+
+pub fn upload_bf16_into(sf: SafetensorsFile, name: str, dst_dptr: u64, expect_bytes: u64) needs { BlCuda } fails { LoadError } {
+    let meta = lookup_tensor(sf, name)?
+    let bytes = tensor_bytes(meta)
+    if bytes != expect_bytes {
+        fail LoadError { msg: "size mismatch for $name: got $bytes, expected $expect_bytes" }
+    }
+    let rc = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + meta.off_start, dst_dptr, bytes)
+    if rc != 0 { fail LoadError { msg: "upload_bf16_into failed for $name (rc=$rc)" } }
+}
+
+priv fn upload_bf16_as_f32_into(sf: SafetensorsFile, name: str, dst_dptr: u64, expect_numel: i64) needs { BlCuda } fails { LoadError } {
+    let meta = lookup_tensor(sf, name)?
+    let numel = tensor_numel(meta)
+    if numel != expect_numel {
+        fail LoadError { msg: "numel mismatch for $name: got $numel, expected $expect_numel" }
+    }
+    let rc = BlCuda.mmap_upload_bf16_as_f32(sf.mmap_handle, sf.data_base + meta.off_start, dst_dptr, numel)
+    if rc != 0 { fail LoadError { msg: "upload_bf16_as_f32_into failed for $name (rc=$rc)" } }
+}
+
+pub fn convert_to_fp8(src_bf16: u64, rows: i32, cols: i32,
+                      mut allocs: Vec<u64>, mut total: u64,
+                      mut out_fp8: u64, mut out_scale: u64) needs { BlCuda } fails { LoadError } {
+    let fp8_bytes = rows.to_u64() * cols.to_u64()
+    let sc_bytes = rows.to_u64() * 4
+    out_fp8 = gpu_alloc(mut allocs, mut total, fp8_bytes)?
+    out_scale = gpu_alloc(mut allocs, mut total, sc_bytes)?
+    let rc = BlCuda.bf16_to_fp8_rows(src_bf16, out_fp8, out_scale, rows, cols)
+    if rc != 0 { fail LoadError { msg: "bf16_to_fp8_rows failed (rc=$rc)" } }
+    if BlCuda.sync() != 0 { fail LoadError { msg: "sync failed after fp8 conversion" } }
+}
+
+priv fn load_nvfp4_factor(sf: SafetensorsFile, prefix: str, wname: str,
+                          mut allocs: Vec<u64>, mut total: u64) -> u64 needs { BlCuda } fails { LoadError } {
+    let amax_name = "${prefix}mlp.experts.${wname}_weight_amax"
+    let den_name = "${prefix}mlp.experts.${wname}_weight_outer_scale_denominator"
+    let amax_meta = lookup_tensor(sf, amax_name)?
+    let den_meta = lookup_tensor(sf, den_name)?
+    let den_count = tensor_numel(den_meta).to_i32()
+
+    let tmp_amax = BlCuda.alloc(tensor_bytes(amax_meta))
+    let tmp_den = BlCuda.alloc(tensor_bytes(den_meta))
+    if tmp_amax == 0 || tmp_den == 0 { fail LoadError { msg: "OOM loading nvfp4 factor" } }
+    let rc1 = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + amax_meta.off_start, tmp_amax, tensor_bytes(amax_meta))
+    let rc2 = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + den_meta.off_start, tmp_den, tensor_bytes(den_meta))
+    if rc1 != 0 || rc2 != 0 {
+        let _ = BlCuda.free(tmp_amax)
+        let _ = BlCuda.free(tmp_den)
+        fail LoadError { msg: "upload nvfp4 amax/denom failed" }
+    }
+    let dst = gpu_alloc(mut allocs, mut total, EXPERTS.to_u64() * 4)?
+    let rc3 = BlCuda.compute_nvfp4_factor(tmp_amax, tmp_den, den_count, dst, EXPERTS)
+    let _ = BlCuda.sync()
+    let _ = BlCuda.free(tmp_amax)
+    let _ = BlCuda.free(tmp_den)
+    if rc3 != 0 { fail LoadError { msg: "compute_nvfp4_factor failed" } }
+    dst
+}
+
+pub fn load_inkling_weights(model_dir: str, dense_fp8: bool) -> ModelWeights needs { BlCuda } fails { LoadError, ParseError } {
+    let st_path = "$model_dir/model-00001-of-00001.safetensors"
+    let sf = open_safetensors(st_path)?
+    defer { let _ = BlCuda.mmap_close(sf.mmap_handle) }
+
+    let allocs: Vec<u64> = []
+    let total: u64 = 0
+    let layers: Vec<LayerWeights> = []
+
+    let seg_names: Vec<str> = [
+        "attn.wq_du.weight",
+        "attn.gate_attn.weight",
+        "attn.wr_du.weight",
+        "attn.attn_sink_proj.weight",
+        "attn.wk_dv.weight",
+        "attn.wv_dv.weight",
+        "attn.k_sconv.weight_proj",
+        "attn.v_sconv.weight_proj",
+    ]
+    let seg_rows: Vec<i32> = [3072, 3072, 384, 24, 1024, 1024, 32, 32]
+
+    for l_u in 0..24 {
+        let l = l_u.to_i32()
+        let p = "model.llm.layers.$l."
+        let full = is_full_layer(l)
+        let lp = is_loop_layer(l)
+        let nv = is_nvfp4_layer(l)
+        let r_proj = proj_rows_for(full)
+        let n_segs = num_segs_for(full).to_u64()
+
+        // 1. Stacked wproj [R, H]
+        let wproj_bf16_bytes = r_proj.to_u64() * H.to_u64() * 2
+        let wproj_tmp = if dense_fp8 { BlCuda.alloc(wproj_bf16_bytes) } else { gpu_alloc(mut allocs, mut total, wproj_bf16_bytes)? }
+        if wproj_tmp == 0 { fail LoadError { msg: "OOM wproj tmp layer $l" } }
+        let row_off: u64 = 0
+        for s in 0..n_segs {
+            let s_bytes = seg_rows[s].to_u64() * H.to_u64() * 2
+            upload_bf16_into(sf, "$p${seg_names[s]}", wproj_tmp + row_off, s_bytes)?
+            row_off += s_bytes
+        }
+        let wproj_ptr: u64 = wproj_tmp
+        let wproj_sc: u64 = 0
+        if dense_fp8 {
+            convert_to_fp8(wproj_tmp, r_proj, H, mut allocs, mut total, mut wproj_ptr, mut wproj_sc)?
+            let _ = BlCuda.free(wproj_tmp)
+        }
+
+        // 2. wo [H, 3072]
+        let wo_bf16_bytes = H.to_u64() * Q_DIM.to_u64() * 2
+        let wo_tmp = if dense_fp8 { BlCuda.alloc(wo_bf16_bytes) } else { gpu_alloc(mut allocs, mut total, wo_bf16_bytes)? }
+        if wo_tmp == 0 { fail LoadError { msg: "OOM wo tmp layer $l" } }
+        upload_bf16_into(sf, "${p}attn.wo_ud.weight", wo_tmp, wo_bf16_bytes)?
+        let wo_ptr: u64 = wo_tmp
+        let wo_sc: u64 = 0
+        if dense_fp8 {
+            convert_to_fp8(wo_tmp, H, Q_DIM, mut allocs, mut total, mut wo_ptr, mut wo_sc)?
+            let _ = BlCuda.free(wo_tmp)
+        }
+
+        // 3. Attention scales, rel_proj, convs
+        let q_scale = upload_f32_tensor(sf, "${p}attn.q_l2_clip.scale", mut allocs, mut total)?
+        let r_scale = upload_f32_tensor(sf, "${p}attn.rel_l2_clip.scale", mut allocs, mut total)?
+        let rel_proj = upload_f32_tensor(sf, "${p}attn.rel_logits_proj.proj", mut allocs, mut total)?
+        let k_conv = if full {
+            upload_f32_tensor(sf, "${p}attn.k_sconv.static_w", mut allocs, mut total)?
+        } else {
+            upload_f32_tensor(sf, "${p}attn.k_sconv.weight", mut allocs, mut total)?
+        }
+        let v_conv = if full {
+            upload_f32_tensor(sf, "${p}attn.v_sconv.static_w", mut allocs, mut total)?
+        } else {
+            upload_f32_tensor(sf, "${p}attn.v_sconv.weight", mut allocs, mut total)?
+        }
+        let attn_conv = upload_f32_tensor(sf, "${p}attn_sconv.weight", mut allocs, mut total)?
+        let mlp_conv = upload_f32_tensor(sf, "${p}mlp_sconv.weight", mut allocs, mut total)?
+
+        // 4. Stacked attn_norm3 [3, H] FP32 & mlp_norm [H] FP32
+        let h_f32_bytes = H.to_u64() * 4
+        let attn_norm3 = gpu_alloc(mut allocs, mut total, 3 * h_f32_bytes)?
+        if full {
+            upload_bf16_as_f32_into(sf, "${p}q_input_norm.weight", attn_norm3, H.to_i64())?
+            upload_bf16_as_f32_into(sf, "${p}k_input_norm.weight", attn_norm3 + h_f32_bytes, H.to_i64())?
+            upload_bf16_as_f32_into(sf, "${p}v_input_norm.weight", attn_norm3 + 2 * h_f32_bytes, H.to_i64())?
+        } else {
+            upload_bf16_as_f32_into(sf, "${p}attn_norm.weight", attn_norm3, H.to_i64())?
+            let _ = BlCuda.copy_d2d(attn_norm3 + h_f32_bytes, attn_norm3, h_f32_bytes)
+            let _ = BlCuda.copy_d2d(attn_norm3 + 2 * h_f32_bytes, attn_norm3, h_f32_bytes)
+        }
+        let mlp_norm = upload_f32_tensor(sf, "${p}mlp_norm.weight", mut allocs, mut total)?
+
+        // 5. AttnRes queries
+        let attn_query: u64 = if l > 0 {
+            let prev = l - 1
+            upload_f32_tensor(sf, "model.llm.attn_res.attn_queries.$prev", mut allocs, mut total)?
+        } else { 0 }
+        let attn_query_q: i32 = if full { 3 } else { 1 }
+        let mlp_query = upload_f32_tensor(sf, "model.llm.attn_res.mlp_queries.$l", mut allocs, mut total)?
+
+        // 6. Loop cross-pass controllers (layers 6..17)
+        let qkv_gd: u64 = 0
+        let qkv_gf: u64 = 0
+        let qkv_gg: u64 = 0
+        let mlp_gd: u64 = 0
+        let mlp_gf: u64 = 0
+        let mlp_gg: u64 = 0
+        if lp {
+            let down_bytes = GATE_RANK.to_u64() * (2 * H).to_u64() * 2
+            let fg_numel = H.to_i64() * GATE_RANK.to_i64()
+            let fg_bytes = fg_numel.to_u64() * 4
+            qkv_gd = gpu_alloc(mut allocs, mut total, 3 * down_bytes)?
+            qkv_gf = gpu_alloc(mut allocs, mut total, 3 * fg_bytes)?
+            qkv_gg = gpu_alloc(mut allocs, mut total, 3 * fg_bytes)?
+            let ckpts: Vec<str> = ["attn", "k", "v"]
+            for g in 0..3 {
+                let cp = "${p}controllers.${ckpts[g]}."
+                upload_bf16_into(sf, "${cp}down_weight", qkv_gd + g * down_bytes, down_bytes)?
+                upload_bf16_as_f32_into(sf, "${cp}forget_weight", qkv_gf + g * fg_bytes, fg_numel)?
+                upload_bf16_as_f32_into(sf, "${cp}gain_weight", qkv_gg + g * fg_bytes, fg_numel)?
+            }
+            let mp = "${p}controllers.mlp."
+            mlp_gd = gpu_alloc(mut allocs, mut total, down_bytes)?
+            mlp_gf = gpu_alloc(mut allocs, mut total, fg_bytes)?
+            mlp_gg = gpu_alloc(mut allocs, mut total, fg_bytes)?
+            upload_bf16_into(sf, "${mp}down_weight", mlp_gd, down_bytes)?
+            upload_bf16_as_f32_into(sf, "${mp}forget_weight", mlp_gf, fg_numel)?
+            upload_bf16_as_f32_into(sf, "${mp}gain_weight", mlp_gg, fg_numel)?
+        }
+
+        // 7. Router + MoE experts
+        let router_w = upload_raw_tensor(sf, "${p}mlp.gate.weight", mut allocs, mut total)?
+        let router_bias = upload_f32_tensor(sf, "${p}mlp.gate.bias", mut allocs, mut total)?
+        let w13 = upload_raw_tensor(sf, "${p}mlp.experts.w13_weight", mut allocs, mut total)?
+        let w13_scale = upload_raw_tensor(sf, "${p}mlp.experts.w13_weight_scale", mut allocs, mut total)?
+        let w2 = upload_raw_tensor(sf, "${p}mlp.experts.w2_weight", mut allocs, mut total)?
+        let w2_scale = upload_raw_tensor(sf, "${p}mlp.experts.w2_weight_scale", mut allocs, mut total)?
+        let w13_factor: u64 = if nv { load_nvfp4_factor(sf, p, "w13", mut allocs, mut total)? } else { 0 }
+        let w2_factor: u64 = if nv { load_nvfp4_factor(sf, p, "w2", mut allocs, mut total)? } else { 0 }
+
+        layers.push(LayerWeights {
+            idx: l,
+            is_full: full,
+            is_loop: lp,
+            expert_fmt: if nv { 0 } else { 1 },
+            attn_norm3: attn_norm3,
+            mlp_norm: mlp_norm,
+            wproj: wproj_ptr,
+            wproj_scale: wproj_sc,
+            wo: wo_ptr,
+            wo_scale: wo_sc,
+            q_scale: q_scale,
+            r_scale: r_scale,
+            rel_proj: rel_proj,
+            k_conv: k_conv,
+            v_conv: v_conv,
+            attn_conv: attn_conv,
+            mlp_conv: mlp_conv,
+            attn_query: attn_query,
+            attn_query_q: attn_query_q,
+            mlp_query: mlp_query,
+            qkv_gate_down: qkv_gd,
+            qkv_gate_forget: qkv_gf,
+            qkv_gate_gain: qkv_gg,
+            mlp_gate_down: mlp_gd,
+            mlp_gate_forget: mlp_gf,
+            mlp_gate_gain: mlp_gg,
+            router_w: router_w,
+            router_bias: router_bias,
+            w13: w13,
+            w13_scale: w13_scale,
+            w13_factor: w13_factor,
+            w2: w2,
+            w2_scale: w2_scale,
+            w2_factor: w2_factor,
+        })
+    }
+
+    // Global tensors
+    // message_queries [12, 4, H] FP32 interleaved from cross_pass_queries [24, H] & cross_pass_kv_queries [24, H]
+    let row_f32_bytes = H.to_u64() * 4
+    let mq_ptr = gpu_alloc(mut allocs, mut total, 12 * 4 * row_f32_bytes)?
+    let mq_meta = lookup_tensor(sf, "model.llm.middle_cycle_cross_pass_queries")?
+    let mkv_meta = lookup_tensor(sf, "model.llm.middle_cycle_cross_pass_kv_queries")?
+    for i in 0..12 {
+        let dst_base = mq_ptr + i * 4 * row_f32_bytes
+        let _ = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + mq_meta.off_start + (2 * i) * row_f32_bytes, dst_base, row_f32_bytes)
+        let _ = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + mkv_meta.off_start + (2 * i) * row_f32_bytes, dst_base + row_f32_bytes, row_f32_bytes)
+        let _ = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + mkv_meta.off_start + (2 * i + 1) * row_f32_bytes, dst_base + 2 * row_f32_bytes, row_f32_bytes)
+        let _ = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + mq_meta.off_start + (2 * i + 1) * row_f32_bytes, dst_base + 3 * row_f32_bytes, row_f32_bytes)
+    }
+
+    let embed = upload_raw_tensor(sf, "model.llm.embed.weight", mut allocs, mut total)?
+    let embed_norm = upload_f32_tensor(sf, "model.llm.embed_norm.weight", mut allocs, mut total)?
+    let final_query = upload_f32_tensor(sf, "model.llm.attn_res.output_query", mut allocs, mut total)?
+    let final_norm = upload_f32_tensor(sf, "model.llm.norm.weight", mut allocs, mut total)?
+
+    // Unembed [:UNPADDED_VOCAB, H]
+    let unemb_meta = lookup_tensor(sf, "model.llm.unembed.weight")?
+    let unemb_bf16_bytes = UNPADDED_VOCAB.to_u64() * H.to_u64() * 2
+    let unemb_tmp = if dense_fp8 { BlCuda.alloc(unemb_bf16_bytes) } else { gpu_alloc(mut allocs, mut total, unemb_bf16_bytes)? }
+    if unemb_tmp == 0 { fail LoadError { msg: "OOM unembed tmp" } }
+    let rc_u = BlCuda.mmap_upload_raw(sf.mmap_handle, sf.data_base + unemb_meta.off_start, unemb_tmp, unemb_bf16_bytes)
+    if rc_u != 0 { fail LoadError { msg: "upload unembed failed (rc=$rc_u)" } }
+    let unemb_ptr: u64 = unemb_tmp
+    let unemb_sc: u64 = 0
+    if dense_fp8 {
+        convert_to_fp8(unemb_tmp, UNPADDED_VOCAB, H, mut allocs, mut total, mut unemb_ptr, mut unemb_sc)?
+        let _ = BlCuda.free(unemb_tmp)
+    }
+
+    let _ = BlCuda.sync()
+    ModelWeights {
+        dense_fp8: dense_fp8,
+        total_vram_bytes: total,
+        layers: layers,
+        message_queries: mq_ptr,
+        embed: embed,
+        embed_norm: embed_norm,
+        final_query: final_query,
+        final_norm: final_norm,
+        unembed: unemb_ptr,
+        unembed_scale: unemb_sc,
+        allocs: allocs,
+    }
+}
+
+pub fn free_weights(w: ModelWeights) needs { BlCuda } {
+    for p in w.allocs {
+        let _ = BlCuda.free(p)
+    }
+}

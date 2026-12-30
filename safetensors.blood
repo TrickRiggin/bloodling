@@ -1,0 +1,277 @@
+namespace bloodling
+
+// Native Blood safetensors binary header reader + JSON index parser.
+// Reads the 8-byte LE header length and parses every tensor's dtype, shape, and byte offsets
+// directly in Blood, then streams raw tensor slices to GPU VRAM via BlCuda mmap handles.
+
+pub struct TensorMeta {
+    pub name: str
+    pub dtype: str
+    pub shape: Vec<i64>
+    pub off_start: u64
+    pub off_end: u64
+}
+
+pub struct SafetensorsFile {
+    pub mmap_handle: u64
+    pub file_size: u64
+    pub data_base: u64
+    pub tensors: Map<str, TensorMeta>
+}
+
+pub struct ParseError {
+    pub msg: str
+}
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() {
+        let ch = b[p]
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            p += 1
+        } else {
+            return p
+        }
+    }
+    p
+}
+
+priv fn parse_json_string(b: [u8], pos: u64, mut next_pos: u64) -> str fails { ParseError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 34 {
+        fail ParseError { msg: "expected '\"' at $p" }
+    }
+    p += 1
+    let start = p
+    while p < b.len() {
+        let ch = b[p]
+        if ch == 92 {
+            // backslash escape
+            p += 2
+        } else if ch == 34 {
+            let out = std.text.from_utf8_slice(b[start..p]) catch {
+                std.Malformed { .. } => fail ParseError { msg: "invalid utf8 in key" }
+            }
+            next_pos = p + 1
+            return out
+        } else {
+            p += 1
+        }
+    }
+    fail ParseError { msg: "unterminated json string" }
+}
+
+priv fn parse_json_u64(b: [u8], pos: u64, mut next_pos: u64) -> u64 fails { ParseError } {
+    let p = skip_ws(b, pos)
+    let start = p
+    let val: u64 = 0
+    while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+        val = val * 10 + (b[p] - 48).to_u64()
+        p += 1
+    }
+    if p == start {
+        fail ParseError { msg: "expected integer at $p" }
+    }
+    next_pos = p
+    val
+}
+
+priv fn skip_json_value(b: [u8], pos: u64) -> u64 fails { ParseError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() { fail ParseError { msg: "unexpected EOF" } }
+    let ch = b[p]
+    if ch == 34 {
+        let np: u64 = 0
+        let _ = parse_json_string(b, p, mut np)?
+        return np
+    }
+    if ch == 123 || ch == 91 {
+        let depth: i32 = 0
+        let in_str = false
+        while p < b.len() {
+            let c = b[p]
+            if in_str {
+                if c == 92 { p += 2 }
+                else if c == 34 { in_str = false; p += 1 }
+                else { p += 1 }
+            } else {
+                if c == 34 { in_str = true; p += 1 }
+                else if c == 123 || c == 91 { depth += 1; p += 1 }
+                else if c == 125 || c == 93 {
+                    depth -= 1
+                    p += 1
+                    if depth == 0 { return p }
+                } else { p += 1 }
+            }
+        }
+        fail ParseError { msg: "unterminated json container" }
+    }
+    while p < b.len() {
+        let c = b[p]
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 {
+            return p
+        }
+        p += 1
+    }
+    p
+}
+
+priv fn parse_u64_array(b: [u8], pos: u64, mut next_pos: u64) -> Vec<u64> fails { ParseError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 91 { fail ParseError { msg: "expected '[' at $p" } }
+    p += 1
+    let vals: Vec<u64> = []
+    p = skip_ws(b, p)
+    if p < b.len() && b[p] == 93 {
+        next_pos = p + 1
+        return vals
+    }
+    while p < b.len() {
+        let np: u64 = 0
+        let v = parse_json_u64(b, p, mut np)?
+        vals.push(v)
+        p = skip_ws(b, np)
+        if p < b.len() && b[p] == 44 {
+            p += 1
+        } else if p < b.len() && b[p] == 93 {
+            next_pos = p + 1
+            return vals
+        } else {
+            fail ParseError { msg: "expected ',' or ']' at $p" }
+        }
+    }
+    fail ParseError { msg: "unterminated array" }
+}
+
+pub fn parse_safetensors_header(hdr: [u8]) -> Map<str, TensorMeta> fails { ParseError } {
+    let map: Map<str, TensorMeta> = Map.new()
+    let p = skip_ws(hdr, 0)
+    if p >= hdr.len() || hdr[p] != 123 { fail ParseError { msg: "header must start with '{'" } }
+    p += 1
+    while p < hdr.len() {
+        p = skip_ws(hdr, p)
+        if p < hdr.len() && hdr[p] == 125 { return map }
+        let np: u64 = 0
+        let key = parse_json_string(hdr, p, mut np)?
+        p = skip_ws(hdr, np)
+        if p >= hdr.len() || hdr[p] != 58 { fail ParseError { msg: "expected ':' after key $key" } }
+        p = skip_ws(hdr, p + 1)
+
+        if key == "__metadata__" {
+            p = skip_json_value(hdr, p)?
+        } else {
+            if p >= hdr.len() || hdr[p] != 123 { fail ParseError { msg: "expected object for $key" } }
+            p += 1
+            let dtype = ""
+            let shape: Vec<i64> = []
+            let off0: u64 = 0
+            let off1: u64 = 0
+            while p < hdr.len() {
+                p = skip_ws(hdr, p)
+                if p < hdr.len() && hdr[p] == 125 { p += 1; break }
+                let fn_np: u64 = 0
+                let field = parse_json_string(hdr, p, mut fn_np)?
+                p = skip_ws(hdr, fn_np)
+                if p >= hdr.len() || hdr[p] != 58 { fail ParseError { msg: "expected ':' for field $field" } }
+                p = skip_ws(hdr, p + 1)
+                if field == "dtype" {
+                    let vn: u64 = 0
+                    dtype = parse_json_string(hdr, p, mut vn)?
+                    p = vn
+                } else if field == "shape" {
+                    let vn: u64 = 0
+                    let arr = parse_u64_array(hdr, p, mut vn)?
+                    for d in arr { shape.push(d.to_i64()) }
+                    p = vn
+                } else if field == "data_offsets" {
+                    let vn: u64 = 0
+                    let arr = parse_u64_array(hdr, p, mut vn)?
+                    if arr.len() != 2 { fail ParseError { msg: "bad data_offsets for $key" } }
+                    off0 = arr[0]
+                    off1 = arr[1]
+                    p = vn
+                } else {
+                    p = skip_json_value(hdr, p)?
+                }
+                p = skip_ws(hdr, p)
+                if p < hdr.len() && hdr[p] == 44 { p += 1 }
+            }
+            let meta = TensorMeta {
+                name: key.clone(),
+                dtype: dtype,
+                shape: shape,
+                off_start: off0,
+                off_end: off1,
+            }
+            map.insert(move key, move meta)
+        }
+        p = skip_ws(hdr, p)
+        if p < hdr.len() && hdr[p] == 44 { p += 1 }
+    }
+    map
+}
+
+pub fn open_safetensors(path: str) -> SafetensorsFile needs { BlCuda } fails { ParseError } {
+    let fsize: u64 = 0
+    let handle: u64 = 0
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail ParseError { msg: "path contains NUL" }
+        }
+        handle = BlCuda.mmap_open(cpath, mut fsize)
+    }
+    if handle == 0 {
+        fail ParseError { msg: "failed to mmap $path" }
+    }
+    if fsize < 8 {
+        let _ = BlCuda.mmap_close(handle)
+        fail ParseError { msg: "file too small: $path" }
+    }
+    let len_buf: Vec<u8> = Vec.filled(8, 0)
+    if BlCuda.mmap_read_bytes(handle, 0, mut len_buf, 8) != 0 {
+        let _ = BlCuda.mmap_close(handle)
+        fail ParseError { msg: "failed reading header length" }
+    }
+    let hdr_len: u64 = len_buf[0].to_u64()
+        + (len_buf[1].to_u64() * 256)
+        + (len_buf[2].to_u64() * 65536)
+        + (len_buf[3].to_u64() * 16777216)
+        + (len_buf[4].to_u64() * 4294967296)
+        + (len_buf[5].to_u64() * 1099511627776)
+        + (len_buf[6].to_u64() * 281474976710656)
+        + (len_buf[7].to_u64() * 72057594037927936)
+
+    let hdr_buf: Vec<u8> = Vec.filled(hdr_len, 0)
+    if BlCuda.mmap_read_bytes(handle, 8, mut hdr_buf, hdr_len) != 0 {
+        let _ = BlCuda.mmap_close(handle)
+        fail ParseError { msg: "failed reading safetensors json header" }
+    }
+    let tensors = parse_safetensors_header(hdr_buf)?
+    SafetensorsFile {
+        mmap_handle: handle,
+        file_size: fsize,
+        data_base: 8 + hdr_len,
+        tensors: tensors,
+    }
+}
+
+pub fn tensor_bytes(meta: TensorMeta) -> u64 {
+    meta.off_end - meta.off_start
+}
+
+pub fn tensor_numel(meta: TensorMeta) -> i64 {
+    let n: i64 = 1
+    for d in meta.shape { n = n * d }
+    n
+}
+
+test "parse minimal safetensors header" {
+    let sample = "{\"__metadata__\":{\"format\":\"pt\"},\"w\":{\"dtype\":\"BF16\",\"shape\":[2,3],\"data_offsets\":[0,12]}}"
+    let m = parse_safetensors_header(std.bytes.of_str(sample))?
+    assert m.len() == 1
+    let t = m.get("w") catch { _ => fail ParseError { msg: "missing w" } }
+    assert t.dtype == "BF16"
+    assert t.off_start == 0
+    assert t.off_end == 12
+    assert t.shape.len() == 2
+}
