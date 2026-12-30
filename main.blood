@@ -447,11 +447,11 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
             }
             let args = std.os.args()
             if args.len() == 0 || args[0] == "info" {
-                let mdir = if args.len() > 1 { args[1] } else { "/home/austi/models/hf/Inkling-2-Mini" }
+                let mdir = if args.len() > 1 { args[1] } else { "./models/Inkling-2-Mini" }
                 return cmd_info(mdir)?
             }
             if args[0] == "trace" {
-                let mdir = if args.len() > 1 { args[1] } else { "/home/austi/models/hf/Inkling-2-Mini" }
+                let mdir = if args.len() > 1 { args[1] } else { "./models/Inkling-2-Mini" }
                 let fp8 = if args.len() > 2 { args[2] != "bf16" } else { true }
                 let plan = build_visit_plan()
                 let w = load_inkling_weights(mdir, fp8)?

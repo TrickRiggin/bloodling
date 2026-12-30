@@ -14,14 +14,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", "/home/austi/models/hf/Inkling-2-Mini")
+MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini"))
 GOLDEN_JSON = os.environ.get(
     "INKLING_GOLDEN_JSON",
-    "/home/austi/inkling-2-mini-abliterated-ingine/native/tests/golden/model/orig_kv16_chat.json",
+    os.path.expanduser("~/inkling-2-mini-abliterated-ingine/native/tests/golden/model/orig_kv16_chat.json"),
 )
 DENSE_MODE = sys.argv[1] if len(sys.argv) > 1 else "fp8"
 USE_SPEC = "--spec" in sys.argv
-DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", "/home/austi/models/hf/Inkling-2-Mini-DFlash2")
+DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini-DFlash2"))
 
 
 def main():

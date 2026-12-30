@@ -19,8 +19,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bloodling_bin"
-MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", "/home/austi/models/hf/Inkling-2-Mini")
-DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", "/home/austi/models/hf/Inkling-2-Mini-DFlash2")
+MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini"))
+DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini-DFlash2"))
 PORT = int(os.environ.get("BLOODLING_TEST_PORT", "18091"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 

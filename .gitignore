@@ -5,3 +5,4 @@ bloodling_bin
 __pycache__/
 .blood/
 *.tmp
+scripts/oak.sh

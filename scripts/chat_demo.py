@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", "/home/austi/models/hf/Inkling-2-Mini")
-DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", "/home/austi/models/hf/Inkling-2-Mini-DFlash2")
+MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini"))
+DFLASH_DIR = os.environ.get("INKLING_DFLASH_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini-DFlash2"))
 
 
 def main():

@@ -2,7 +2,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CUDA_DIR="${CUDA_DIR:-$HOME/inkling-2-mini-abliterated-ingine/.cuda-toolkit/nvidia/cu13}"
+if [ -z "${CUDA_DIR:-}" ]; then
+  if command -v nvcc >/dev/null 2>&1; then
+    CUDA_DIR="$(cd "$(dirname "$(command -v nvcc)")/.." && pwd)"
+  elif [ -x /usr/local/cuda/bin/nvcc ]; then
+    CUDA_DIR="/usr/local/cuda"
+  else
+    CUDA_DIR="$HOME/inkling-2-mini-abliterated-ingine/.cuda-toolkit/nvidia/cu13"
+  fi
+fi
 NVCC="$CUDA_DIR/bin/nvcc"
 
 if [ ! -x "$NVCC" ]; then
