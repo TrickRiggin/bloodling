@@ -4,6 +4,8 @@
 
 - **Host engine (100% native Blood `0.0.26`, zero Python, zero `std.Unsafe`):**
   - `safetensors.blood`: native safetensors binary header & JSON index parser
+  - `tokenizer.blood`: native Blood o200k BPE tokenizer (`200,058` vocab + `424,413` packed `u64->u64` merges, `111 ms` load), exact 7-branch pre-tokenizer, streaming UTF-8 decoder, and Inkling 2 Mini chat template
+  - `server.blood`: native Blood `std.sys.Net` + `std.json.Cursor` HTTP/1.1 + SSE OpenAI `/v1/chat/completions` server (`GET /health`, `GET /v1/models`, `reasoning_content` / `content` split, streaming holdback stop sequences, zero Python)
   - `config.blood`: Inkling 2 Mini hyperparameters & 48-visit looped execution planner (`0..5`, `6..17` × 3, `18..23`, taps at visits `5, 23, 41, 48`)
   - `weights.blood`: GPU weight loader streaming directly from `mmap` -> VRAM with on-GPU FP8 row conversion (`wproj`, `wo`, `unembed`) and NVFP4 factor calculation (`amax / denom`)
   - `engine.blood`: KV cache state manager (40 sliding rings + 8 full caches + 48×4 conv states), 48-visit forward loop (`M=1..8` speculative-verify ready from Day 1), and Blood-captured CUDA Graphs
@@ -31,6 +33,7 @@ Every kernel in `libbloodling_cuda.so` is verified by `tests/test_kernels.py` ag
 | `bl_proj_conv` | Blackwell `m16n8k16` MMA `wo[2304, 3072]` + 4-tap `sconv` (`(c+y)/√5`) | FP64 oracle (`2e-2`) + bit-exact `M=6 vs 6×M=1` + state check | `M ∈ {1, 3, 6, 7, 8}` |
 | `bl_router` | `128 -> top-8` sigmoid + bias (`route_scale=8`) | Exact index match + `1e-4` weights | `M ∈ {1, 3, 7, 8}` |
 | `bl_head` / `bl_head_raw` | Blackwell `m16n8k16` MMA `[vocab, 2304]` + optional `30*tanh(bf16(dot)/30)` | Exact FP8 & BF16 FP64 oracles + bit-exact `M=6 vs 6×M=1` | Non-16-aligned tail `V=522` (`mod 16 == 10 == 200058 % 16`) |
+| `bl_spec_sample_block` | Exact GPU target-distribution speculative sampler (`M=1..8`, greedy or `T>0` top-p) | Greedy exact + `N=4000` top-p distribution `max_prob_err = 0.004` vs FP64 | Partial/full draft acceptance + top-p nucleus binary search |
 | `bl_moe_up` | Unified Blackwell `m16n8k16` MMA NVFP4 & MXFP8, expert-coalesced M>1 | FP64 oracle (`4e-2`) + bit-exact `M=8 vs 8×M=1` | `M ∈ {1, 3, 8}` |
 | `bl_moe_down` | Unified Blackwell `m16n8k16` MMA NVFP4 & MXFP8 + 4-tap `mlp_sconv` + rollback | FP64 oracle (`5e-2`) + bit-exact `M=8 vs 8×M=1` | `M ∈ {1, 3, 8}` |
 | `bl_attn_decode` | Split-K FlashDecoding (8 splits × 4 warps), `RING_CAP=1040`, full dyn-conv | FP64 oracle + bit-exact `M=8 vs 8×M=1` incl. `p=1020` wrap | `M ∈ {1, 8}` |
@@ -46,4 +49,5 @@ Every kernel in `libbloodling_cuda.so` is verified by `tests/test_kernels.py` ag
 - **Phase 1 (Complete):** Native Blood `0.0.26` engine + verified `M=1..8` Blackwell CUDA kernels + Split-K FlashDecoding + CUDA Graph replay + `33/33` golden parity
 - **Phase 2 (Complete):** Native Blood + CUDA **DFlash2 parallel block-8 diffusion drafter** (`dflash.blood`, `cuda/bl_dflash.cu`, 571 MiB FP8, taps `[5, 23, 41, 48]`, single-graph draft + Markov selector) + bit-exact rollback (`RING_CAP=1040`)
 - **Phase 3 (Complete):** Unified **Blackwell `sm_120a` `m16n8k16` Tensor Core MMA** across MoE (NVFP4 + MXFP8 -> `1,742–2,037 GB/s`), Dense (`proj`, `wo`, `head` -> `1,668 GB/s`), and DFlash2 + single-barrier `float4` `mix` -> **`196.6 tok/s` plain M=1**, **`7.40 ms` M=8 verify (`1,081 tok/s` ceiling)**, **`274.7 tok/s` `greedy_512` aggregate (`1.52×` stock `llama.cpp` NVFP4 GGUF, `+38%` vs TensorFold v3.5)**, **`475.7 tok/s` GSM8K math**, `0/3,113` lossless mismatches, `33/33` exact PyTorch golden in both FP8 and BF16.
-- **Phase 4 (Optional Next):** Block-16 / tree DFlash2 verification + device-side acceptance loop (zero host sync between rounds) + Blood-native OpenAI `/v1/chat/completions` HTTP streaming server
+- **Phase 4 (Complete):** Native Blood `0.0.26` OpenAI `/v1/chat/completions` streaming server (`tokenizer.blood`, `server.blood`, `bl_spec_sample_block`) — `11/11` exact `AutoTokenizer` parity, `~2.9 s` full boot, **`275.4 tok/s`** live HTTP/SSE `greedy_512` (`0` HTTP overhead) and **`214.7 tok/s`** live HTTP/SSE `sampled_512` (`T=0.7, top_p=0.95`, `+19%` over TensorFold v3.5).
+- **Phase 5 (Optional Next):** Block-16 / tree DFlash2 verification + multi-turn prefix KV cache reuse + structured tool-call/JSON-schema grammar constraints

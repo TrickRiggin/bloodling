@@ -152,6 +152,17 @@ int32_t bl_df_select_path(uint64_t topk_vals_f32, uint64_t topk_ids_i32,
 
 // Argmax over [M, vocab] FP32 logits -> [M] int64 token IDs on device
 int32_t bl_argmax(uint64_t logits_f32, int32_t M, int32_t vocab, uint64_t out_tokens_i64);
+
+// Exact target-distribution GPU sampling & speculative block verifier (M=1..8):
+// - temperature <= 0: exact greedy argmax verify against drafts[0..M-2]
+// - temperature > 0: exact top-p nucleus + Leviathan/Chen rejection sampling via Gumbel-Max!
+// Writes out_accepted_i32[0] in [0..M-1] and out_bonus_i64[0] (sampled/greedy token at slot `accepted`).
+int32_t bl_spec_sample_block(uint64_t logits_f32, int32_t M, int32_t vocab,
+                             uint64_t drafts_i64,
+                             float temperature, float top_p,
+                             uint64_t rng_seed,
+                             uint64_t out_accepted_i32,
+                             uint64_t out_bonus_i64);
 float   bl_debug_sum_f32(uint64_t dptr, int64_t count);
 float   bl_debug_sum_bf16(uint64_t dptr, int64_t count);
 

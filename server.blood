@@ -1,0 +1,869 @@
+namespace bloodling
+
+// Native Blood 0.0.26 OpenAI-Compatible HTTP/1.1 + SSE Streaming Server (`bloodling serve`).
+// Zero Python, zero external server dependencies:
+//   - Uses Blood's std.sys.Net TCP sockets + std.json.Cursor + std.json.encode
+//   - Serves GET /health, GET /v1/models, OPTIONS *, POST /v1/chat/completions (stream & non-stream)
+//   - Splits Inkling-2-Mini `<|content_thinking|>` -> delta.reasoning_content and `<|content_text|>` -> delta.content
+//   - Uses Blood-captured CUDA Graphs + DFlash2 Block-8 lossless speculative decoding (greedy & exact top-p!)
+
+priv const CHAN_NONE: i32 = 0
+priv const CHAN_REASONING: i32 = 1
+priv const CHAN_CONTENT: i32 = 2
+
+priv struct HttpReq {
+    pub method: str
+    pub path: str
+    pub body: std.bytes.Bytes
+}
+
+priv struct ChatReq {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+    pub max_tokens: i32
+    pub temperature: f32
+    pub top_p: f32
+    pub stream: bool
+    pub include_usage: bool
+    pub effort_str: str
+    pub stop_seqs: Vec<str>
+    pub has_seed: bool
+    pub seed: u64
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn slice_eq_ci(bs: [u8], from: u64, to: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if to < from || (to - from) != nlen { return false }
+    let i: u64 = 0
+    while i < nlen {
+        if ascii_lower_byte(bs[from + i]) != needle_lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_crlf2(bs: [u8]) -> i64 {
+    let n = bs.len()
+    if n < 4 { return -1 }
+    let i: u64 = 0
+    while i + 3 < n {
+        if bs[i] == 13 && bs[i + 1] == 10 && bs[i + 2] == 13 && bs[i + 3] == 10 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn send_str(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.sys.Net.send(fd, b.view_of()) catch {
+        _ => return false
+    }
+    true
+}
+
+priv fn send_json_response(fd: std.os.Fd, status_line: str, json_body: str) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+    let _ = send_str(fd, hdr)
+    let _ = send_str(fd, json_body)
+}
+
+priv fn send_error(fd: std.os.Fd, status_line: str, msg: str, err_type: str) needs { std.sys.Net } {
+    let jmsg = std.json.encode(msg)
+    let jtype = std.json.encode(err_type)
+    let body = "{\"error\":{\"message\":$jmsg,\"type\":$jtype}}"
+    send_json_response(fd, status_line, body)
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<HttpReq> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let hdr_end: i64 = -1
+    let max_hdr: u64 = 65536
+    let max_body: u64 = 8 * 1024 * 1024
+
+    // 1. Read until \r\n\r\n
+    while hdr_end < 0 {
+        if buf.len() >= max_hdr { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+            _ => return .None
+        }
+        if n == 0 { return .None }
+        hdr_end = find_crlf2(buf.view_of())
+    }
+
+    let h_end = hdr_end.to_u64()
+    let body_start = h_end + 4
+
+    // 2. Parse request line: METHOD PATH HTTP/1.x
+    let view = buf.view_of()
+    let line_end: u64 = 0
+    while line_end < h_end && view[line_end] != 13 && view[line_end] != 10 {
+        line_end += 1
+    }
+    let sp1: u64 = 0
+    while sp1 < line_end && view[sp1] != 32 { sp1 += 1 }
+    if sp1 == 0 || sp1 >= line_end { return .None }
+    let sp2 = sp1 + 1
+    while sp2 < line_end && view[sp2] != 32 { sp2 += 1 }
+    let method = std.text.from_utf8_slice(view[0..sp1]) catch { _ => return .None }
+    let full_path = std.text.from_utf8_slice(view[(sp1 + 1)..sp2]) catch { _ => return .None }
+    // Strip query string if present
+    let q_pos: u64 = 0
+    while q_pos < full_path.len() && full_path.byte(q_pos) != 63 { q_pos += 1 }
+    let path = if q_pos < full_path.len() {
+        std.text.from_utf8_slice(view[(sp1 + 1)..(sp1 + 1 + q_pos)]) catch { _ => full_path }
+    } else { full_path }
+
+    // 3. Scan headers for Content-Length and Expect: 100-continue
+    let content_len: u64 = 0
+    let expect_continue = false
+    let cur = line_end
+    while cur < h_end {
+        while cur < h_end && (view[cur] == 13 || view[cur] == 10) { cur += 1 }
+        if cur >= h_end { break }
+        let lend = cur
+        while lend < h_end && view[lend] != 13 && view[lend] != 10 { lend += 1 }
+        let colon = cur
+        while colon < lend && view[colon] != 58 { colon += 1 }
+        if colon < lend {
+            let vstart = colon + 1
+            while vstart < lend && (view[vstart] == 32 || view[vstart] == 9) { vstart += 1 }
+            let vend = lend
+            while vend > vstart && (view[vend - 1] == 32 || view[vend - 1] == 9) { vend -= 1 }
+            if slice_eq_ci(view, cur, colon, "content-length") {
+                content_len = std.num.parse_u64(
+                    std.text.from_utf8_slice(view[vstart..vend]) catch { _ => "0" }
+                ) catch { _ => 0 }
+            } else if slice_eq_ci(view, cur, colon, "expect") {
+                if slice_eq_ci(view, vstart, vend, "100-continue") {
+                    expect_continue = true
+                }
+            }
+        }
+        cur = lend
+    }
+
+    if content_len > max_body { return .None }
+    if expect_continue && buf.len() < body_start + content_len {
+        let _ = send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+
+    // 4. Read remaining body bytes
+    let want_total = body_start + content_len
+    while buf.len() < want_total {
+        let rem = want_total - buf.len()
+        let chunk = if rem > 65536 { 65536 } else { rem }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch {
+            _ => return .None
+        }
+        if n == 0 { break }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(content_len)
+    if content_len > 0 && buf.len() >= body_start {
+        let avail = buf.len() - body_start
+        let take = if avail < content_len { avail } else { content_len }
+        body.push_bytes(buf.view_range(body_start, body_start + take))
+    }
+
+    .Some(HttpReq { method: method, path: path, body: body })
+}
+
+// Extract message text from either a JSON string or an OpenAI content-part array.
+priv fn extract_msg_content(c: std.json.Cursor) -> str {
+    let k = c.kind() catch { _ => return "" }
+    match k {
+        .Str => c.as_str() catch { _ => "" }
+        .Array => {
+            let ac = c
+            let out = ""
+            loop {
+                let opt = ac.next_elem() catch { _ => break }
+                match opt {
+                    .None => break
+                    .Some(part) => {
+                        let pk = part.kind() catch { _ => continue }
+                        match pk {
+                            .Str => {
+                                let s = part.as_str() catch { _ => "" }
+                                out.push(s)
+                            }
+                            .Object => {
+                                let ptype = part.str_or("type", "text") catch { _ => "text" }
+                                if ptype == "text" || ptype == "input_text" {
+                                    let t = part.str_or("text", "") catch { _ => "" }
+                                    out.push(t)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => ""
+    }
+}
+
+priv fn cursor_to_effort_str(c: std.json.Cursor) -> str {
+    let k = c.kind() catch { _ => return "" }
+    match k {
+        .Str => c.as_str() catch { _ => "" }
+        .Number => {
+            let raw = c.raw() catch { _ => return "" }
+            std.text.from_utf8_slice(raw) catch { _ => "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn parse_chat_req(body: std.bytes.Bytes, max_ctx: i32) -> ChatReq fails { ParseError } {
+    let cur = std.json.Cursor.new(body.view_of())
+    let k = cur.kind() catch {
+        _ => fail ParseError { msg: "invalid JSON body" }
+    }
+    match k {
+        .Object => {}
+        _ => fail ParseError { msg: "request body must be a JSON object" }
+    }
+
+    let model = cur.str_or("model", "Inkling-2-Mini") catch { _ => "Inkling-2-Mini" }
+    let stream = cur.bool_or("stream", false) catch { _ => false }
+    let temp_f64 = cur.f64_or("temperature", 0.6) catch { _ => 0.6 }
+    let top_p_f64 = cur.f64_or("top_p", 0.95) catch { _ => 0.95 }
+
+    let max_tok_i64: i64 = 2048
+    let mt_opt = cur.opt_i64("max_completion_tokens") catch { _ => .None }
+    match mt_opt {
+        .Some(v) => { max_tok_i64 = v }
+        .None => {
+            let mt2 = cur.opt_i64("max_tokens") catch { _ => .None }
+            match mt2 {
+                .Some(v) => { max_tok_i64 = v }
+                .None => {}
+            }
+        }
+    }
+    if max_tok_i64 < 1 { max_tok_i64 = 1 }
+    if max_tok_i64 > max_ctx.to_i64() { max_tok_i64 = max_ctx.to_i64() }
+
+    // stream_options.include_usage
+    let include_usage = false
+    let so_opt = cur.opt_field("stream_options") catch { _ => .None }
+    match so_opt {
+        .Some(so) => {
+            include_usage = so.bool_or("include_usage", false) catch { _ => false }
+        }
+        .None => {}
+    }
+
+    // reasoning_effort & chat_template_kwargs
+    let raw_effort = ""
+    let enable_thinking: i32 = -1
+    let re_opt = cur.opt_field("reasoning_effort") catch { _ => .None }
+    match re_opt {
+        .Some(rc) => { raw_effort = cursor_to_effort_str(rc) }
+        .None => {}
+    }
+    let ctk_opt = cur.opt_field("chat_template_kwargs") catch { _ => .None }
+    match ctk_opt {
+        .Some(ctk) => {
+            if raw_effort.len() == 0 {
+                let cre = ctk.opt_field("reasoning_effort") catch { _ => .None }
+                match cre {
+                    .Some(rc) => { raw_effort = cursor_to_effort_str(rc) }
+                    .None => {}
+                }
+            }
+            let et = ctk.opt_bool("enable_thinking") catch { _ => .None }
+            match et {
+                .Some(b) => { enable_thinking = if b { 1 } else { 0 } }
+                .None => {
+                    let th = ctk.opt_bool("thinking") catch { _ => .None }
+                    match th {
+                        .Some(b) => { enable_thinking = if b { 1 } else { 0 } }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let effort_str = resolve_reasoning_effort(raw_effort, enable_thinking)
+
+    // stop: string or array of strings
+    let stop_seqs: Vec<str> = []
+    let st_opt = cur.opt_field("stop") catch { _ => .None }
+    match st_opt {
+        .Some(sc) => {
+            let sk = sc.kind() catch { _ => .Null }
+            match sk {
+                .Str => {
+                    let s = sc.as_str() catch { _ => "" }
+                    if s.len() > 0 { stop_seqs.push(s) }
+                }
+                .Array => {
+                    let sac = sc
+                    loop {
+                        let eopt = sac.next_elem() catch { _ => break }
+                        match eopt {
+                            .None => break
+                            .Some(ec) => {
+                                let s = ec.as_str() catch { _ => "" }
+                                if s.len() > 0 { stop_seqs.push(s) }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+
+    // seed
+    let has_seed = false
+    let seed: u64 = 0
+    let seed_opt = cur.opt_i64("seed") catch { _ => .None }
+    match seed_opt {
+        .Some(sv) => { has_seed = true; seed = sv.to_u64() }
+        .None => {}
+    }
+
+    // messages
+    let msgs_cur = cur.field("messages") catch {
+        _ => fail ParseError { msg: "missing required field 'messages'" }
+    }
+    let messages: Vec<ChatMessage> = []
+    loop {
+        let opt = msgs_cur.next_elem() catch {
+            _ => fail ParseError { msg: "malformed 'messages' array" }
+        }
+        match opt {
+            .None => break
+            .Some(mc) => {
+                let role = mc.str_or("role", "user") catch { _ => "user" }
+                let name = mc.str_or("name", "") catch { _ => "" }
+                let rcont = mc.str_or("reasoning_content", "") catch { _ => "" }
+                let content = ""
+                let c_opt = mc.opt_field("content") catch { _ => .None }
+                match c_opt {
+                    .Some(cc) => { content = extract_msg_content(cc) }
+                    .None => {}
+                }
+                messages.push(ChatMessage {
+                    role: role,
+                    content: content,
+                    reasoning_content: rcont,
+                    name: name,
+                })
+            }
+        }
+    }
+    if messages.len() == 0 {
+        fail ParseError { msg: "'messages' must be non-empty" }
+    }
+
+    ChatReq {
+        model: model,
+        messages: messages,
+        max_tokens: max_tok_i64.to_i32(),
+        temperature: temp_f64.to_f32(),
+        top_p: top_p_f64.to_f32(),
+        stream: stream,
+        include_usage: include_usage,
+        effort_str: effort_str,
+        stop_seqs: stop_seqs,
+        has_seed: has_seed,
+        seed: seed,
+    }
+}
+
+priv fn find_earliest_stop(haystack: str, stop_seqs: Vec<str>) -> i64 {
+    let best: i64 = -1
+    for s in stop_seqs {
+        if s.len() > 0 {
+            let found = std.text.find(haystack, s) catch { _ => continue }
+            let fi = found.to_i64()
+            if best < 0 || fi < best { best = fi }
+        }
+    }
+    best
+}
+
+priv fn slice_str_bytes(s: str, from: u64, to: u64) -> str {
+    if to <= from || from >= s.len() { return "" }
+    let end = if to > s.len() { s.len() } else { to }
+    let b = std.bytes.Bytes.with_capacity(end - from)
+    b.push_str_range(s, from, end - from)
+    b.into_str_lossy()
+}
+
+// Push new content through stop-sequence holdback buffer; returns text safe to emit now.
+priv fn filter_stop_content(mut hold: str, incoming: str, stop_seqs: Vec<str>, max_stop_len: u64,
+                            mut hit_stop: bool) -> str {
+    if incoming.len() > 0 { hold.push(incoming) }
+    if stop_seqs.len() == 0 {
+        let out = hold.clone()
+        hold = ""
+        return out
+    }
+    let pos = find_earliest_stop(hold, stop_seqs)
+    if pos >= 0 {
+        let out = slice_str_bytes(hold, 0, pos.to_u64())
+        hold = ""
+        hit_stop = true
+        return out
+    }
+    let keep_tail = if max_stop_len > 1 { max_stop_len - 1 } else { 0 }
+    if hold.len() <= keep_tail { return "" }
+    let split = hold.len() - keep_tail
+    // Step back if `split` lands on a UTF-8 continuation byte (0x80..0xBF)
+    while split > 0 && split < hold.len() && (hold.byte(split) & 0xC0) == 0x80 {
+        split -= 1
+    }
+    let emit = slice_str_bytes(hold, 0, split)
+    hold = slice_str_bytes(hold, split, hold.len())
+    emit
+}
+
+// Feed a generated token through Inkling's channel state machine, appending newly decoded UTF-8
+// to `delta_reas` / `delta_cont` and setting `hit_eos = true` on `<|content_model_end_sampling|>`.
+priv fn process_generated_token(tok: Tokenizer, t: i64,
+                                mut chan: i32,
+                                mut u_reas: Utf8StreamBuf, mut u_cont: Utf8StreamBuf,
+                                mut delta_reas: str, mut delta_cont: str,
+                                mut reas_tokens: i32,
+                                mut hit_eos: bool) {
+    if t == TOK_END_SAMPLING || t == TOK_ENDOFTEXT {
+        let fr = utf8_flush(mut u_reas)
+        if fr.len() > 0 { delta_reas.push(fr) }
+        let fc = utf8_flush(mut u_cont)
+        if fc.len() > 0 { delta_cont.push(fc) }
+        hit_eos = true
+        return
+    }
+    if t == TOK_MSG_MODEL {
+        return
+    }
+    if t == TOK_CONTENT_THINKING {
+        chan = CHAN_REASONING
+        return
+    }
+    if t == TOK_CONTENT_TEXT {
+        chan = CHAN_CONTENT
+        return
+    }
+    if t == TOK_END_MESSAGE {
+        if chan == CHAN_REASONING {
+            let fr = utf8_flush(mut u_reas)
+            if fr.len() > 0 { delta_reas.push(fr) }
+        } else if chan == CHAN_CONTENT {
+            let fc = utf8_flush(mut u_cont)
+            if fc.len() > 0 { delta_cont.push(fc) }
+        }
+        chan = CHAN_NONE
+        return
+    }
+
+    // Normal token
+    if chan == CHAN_REASONING {
+        reas_tokens += 1
+        let s = utf8_push_token(tok, mut u_reas, t)
+        if s.len() > 0 { delta_reas.push(s) }
+    } else {
+        // Default to content channel if model emits text directly without channel tag
+        chan = CHAN_CONTENT
+        let s = utf8_push_token(tok, mut u_cont, t)
+        if s.len() > 0 { delta_cont.push(s) }
+    }
+}
+
+priv fn make_sse_chunk(req_id: str, created: i64, model: str,
+                       delta_json: str, finish_json: str) -> str {
+    let jid = std.json.encode(req_id)
+    let jmod = std.json.encode(model)
+    "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":$delta_json,\"finish_reason\":$finish_json}]}\n\n"
+}
+
+priv fn make_usage_json(prompt_toks: i32, comp_toks: i32, reas_toks: i32) -> str {
+    let tot = prompt_toks + comp_toks
+    "{\"prompt_tokens\":$prompt_toks,\"completion_tokens\":$comp_toks,\"total_tokens\":$tot,\"completion_tokens_details\":{\"reasoning_tokens\":$reas_toks}}"
+}
+
+pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
+                 dense_fp8: bool, max_ctx: i32) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, BlCuda }
+    fails { std.sys.IoError, LoadError, ParseError }
+{
+    let t0 = BlCuda.timer_ns()
+    std.sys.Stdio.write_out("[bloodling] loading tokenizer from $model_dir/tokenizer.json ...\n")?
+    let tok = load_tokenizer(model_dir)?
+    let tt = (BlCuda.timer_ns() - t0) / 1000000
+    std.sys.Stdio.write_out("[bloodling] tokenizer ready: ${tok.vocab_size} vocab, ${tok.merges.len()} merges, ${tok.special_strs.len()} specials (${tt} ms)\n")?
+
+    let plan = build_visit_plan()
+    let tw0 = BlCuda.timer_ns()
+    let w = load_inkling_weights(model_dir, dense_fp8)?
+    let df = load_dflash_weights(dflash_dir, dense_fp8)?
+    let tw_ms = (BlCuda.timer_ns() - tw0) / 1000000
+    let tot_mib = (w.total_vram_bytes + df.total_vram_bytes) / (1024 * 1024)
+    std.sys.Stdio.write_out("[bloodling] loaded Inkling-2-Mini + DFlash2 (dense_fp8=$dense_fp8): ${tot_mib} MiB in ${tw_ms} ms\n")?
+
+    let st = create_kv_state(max_ctx)?
+    let b1 = create_work_bufs(1, plan)?
+    let b8 = create_work_bufs(8, plan)?
+    let dfs = create_dflash_state()?
+
+    // Persistent GPU scratch for exact GPU speculative sampling (accepted: i32, bonus: i64)
+    let d_acc = BlCuda.alloc(4)
+    let d_bon = BlCuda.alloc(8)
+    if d_acc == 0 || d_bon == 0 {
+        fail LoadError { msg: "GPU OOM allocating sampler scratch" }
+    }
+
+    // Warmup + capture all 3 CUDA Graphs once at startup!
+    let warm_prompt = render_chat_prompt(tok, [ChatMessage { role: "user", content: "Hi", reasoning_content: "", name: "" }], "0")
+    let _ = prefill_with_dflash_sampled(w, st, b1, b8, plan, df, dfs, warm_prompt, 0.0, 1.0, 1, d_acc, d_bon)?
+    let g1_ok = capture_decode_graph(w, st, mut b1, plan)
+    let g8_ok = capture_spec_verify_graph(w, st, mut b8, plan)
+    let gdf_ok = capture_dflash_graph(w, df, mut dfs, true, false)
+    let _ = BlCuda.sync()
+    std.sys.Stdio.write_out("[bloodling] CUDA Graphs captured: M1=$g1_ok M8_VERIFY=$g8_ok DFLASH2=$gdf_ok (max_ctx=$max_ctx)\n")?
+
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch {
+        _ => fail LoadError { msg: "invalid bind address $host:$port" }
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let total_boot_ms = (BlCuda.timer_ns() - t0) / 1000000
+    std.sys.Stdio.write_out("[bloodling] OpenAI API listening on http://$host:$port (boot=${total_boot_ms} ms, zero Python!)\n")?
+
+    let req_seq: u64 = 0
+    loop {
+        let client_opt: Option<std.os.Fd> = match (std.sys.Net.accept(listener) catch { _ => break }) {
+            fd => .Some(fd)
+        }
+        let client = match client_opt {
+            .Some(f) => f
+            .None => continue
+        }
+
+        let req_opt = read_http_request(client)
+        match req_opt {
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+            .Some(http_req) => {
+                if http_req.method == "OPTIONS" {
+                    let _ = send_str(client, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                if http_req.method == "GET" && (http_req.path == "/health" || http_req.path == "/") {
+                    let body = "{\"status\":\"ok\",\"engine\":\"bloodling\",\"language\":\"blood-0.0.26\",\"model\":\"Inkling-2-Mini\",\"spec\":\"dflash2-block8\",\"vram_mib\":$tot_mib,\"max_ctx\":$max_ctx}"
+                    send_json_response(client, "200 OK", body)
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                if http_req.method == "GET" && http_req.path == "/v1/models" {
+                    let created = std.sys.Clock.wall().ns / 1000000000
+                    let body = "{\"object\":\"list\",\"data\":[{\"id\":\"Inkling-2-Mini\",\"object\":\"model\",\"created\":$created,\"owned_by\":\"bloodling\"}]}"
+                    send_json_response(client, "200 OK", body)
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                if http_req.method != "POST" || http_req.path != "/v1/chat/completions" {
+                    send_error(client, "404 Not Found", "Unknown endpoint: ${http_req.method} ${http_req.path}", "invalid_request_error")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                // Parse /v1/chat/completions JSON
+                let creq_ok = true
+                let creq_err = ""
+                let creq = parse_chat_req(http_req.body, max_ctx) catch {
+                    e => {
+                        creq_ok = false
+                        creq_err = e.msg
+                        ChatReq {
+                            model: "Inkling-2-Mini", messages: [], max_tokens: 1,
+                            temperature: 0.0, top_p: 1.0, stream: false, include_usage: false,
+                            effort_str: "0.9", stop_seqs: [], has_seed: false, seed: 0,
+                        }
+                    }
+                }
+                if !creq_ok {
+                    send_error(client, "400 Bad Request", creq_err, "invalid_request_error")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                req_seq += 1
+                let req_id = "chatcmpl-bl-$req_seq"
+                let created = std.sys.Clock.wall().ns / 1000000000
+                let base_seed: u64 = if creq.has_seed { creq.seed } else { std.sys.Clock.now() ^ req_seq }
+
+                // Render chat prompt & validate context length
+                let prompt = render_chat_prompt(tok, creq.messages, creq.effort_str)
+                let prompt_len = prompt.len().to_i32()
+                if prompt_len + 8 >= max_ctx {
+                    send_error(client, "400 Bad Request", "Prompt length $prompt_len exceeds max_ctx $max_ctx", "invalid_request_error")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                let avail_gen = max_ctx - prompt_len - 8
+                let max_gen = if creq.max_tokens < avail_gen { creq.max_tokens } else { avail_gen }
+
+                // Reset caches & prefill
+                let t_req0 = BlCuda.timer_ns()
+                reset_kv_state(st)
+                reset_dflash_state(dfs)
+                let anchor_ok = true
+                let anchor = prefill_with_dflash_sampled(
+                    w, st, b1, b8, plan, df, dfs, prompt,
+                    creq.temperature, creq.top_p, base_seed, d_acc, d_bon
+                ) catch {
+                    e => { anchor_ok = false; 0 }
+                }
+                if !anchor_ok {
+                    send_error(client, "500 Internal Server Error", "GPU prefill failed", "server_error")
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+
+                let t_first = BlCuda.timer_ns()
+                let spos = prompt_len.to_i64()
+
+                // Streaming HTTP header + role announcement
+                let client_alive = true
+                if creq.stream {
+                    client_alive = send_str(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n")
+                    if client_alive {
+                        let role_chunk = make_sse_chunk(req_id, created, creq.model, "{\"role\":\"assistant\"}", "null")
+                        client_alive = send_str(client, role_chunk)
+                    }
+                }
+
+                let chan = if creq.effort_str == "0" { CHAN_CONTENT } else { CHAN_NONE }
+                let u_reas = create_utf8_stream()
+                let u_cont = create_utf8_stream()
+                let hold_cont = ""
+                let max_stop_len: u64 = 0
+                for sq in creq.stop_seqs {
+                    if sq.len() > max_stop_len { max_stop_len = sq.len() }
+                }
+                let all_reas = ""
+                let all_cont = ""
+                let comp_toks: i32 = 0
+                let reas_toks: i32 = 0
+                let rounds: i32 = 0
+                let total_acc: i32 = 0
+                let hit_eos = false
+                let finish_reason = "length"
+
+                // Process initial token `anchor` from prefill!
+                let d_reas0 = ""
+                let d_cont0_raw = ""
+                comp_toks += 1
+                process_generated_token(tok, anchor, mut chan, mut u_reas, mut u_cont,
+                                        mut d_reas0, mut d_cont0_raw, mut reas_toks, mut hit_eos)
+                let d_cont0 = filter_stop_content(mut hold_cont, d_cont0_raw, creq.stop_seqs, max_stop_len, mut hit_eos)
+                if d_reas0.len() > 0 { all_reas.push(d_reas0) }
+                if d_cont0.len() > 0 { all_cont.push(d_cont0) }
+                if hit_eos { finish_reason = "stop" }
+
+                if creq.stream && client_alive {
+                    if d_reas0.len() > 0 {
+                        let jr = std.json.encode(d_reas0)
+                        client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"reasoning_content\":$jr}", "null"))
+                    }
+                    if d_cont0.len() > 0 && client_alive {
+                        let jc = std.json.encode(d_cont0)
+                        client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"content\":$jc}", "null"))
+                    }
+                }
+
+                // Main DFlash2 Block-8 Speculative Decode Loop (works for BOTH T=0 greedy AND T>0 top-p!)
+                let step_seed = base_seed
+                while comp_toks < max_gen && !hit_eos && client_alive && (spos + 8) < max_ctx.to_i64() {
+                    let drafts = draft_block_8(w, df, dfs, anchor, spos, gdf_ok, true, false) catch {
+                        _ => break
+                    }
+                    let blk: Vec<i64> = [anchor, drafts[0], drafts[1], drafts[2], drafts[3], drafts[4], drafts[5], drafts[6]]
+
+                    let accepted: i32 = 0
+                    let bonus: i64 = 0
+                    // xorshift64 (overflow-free in Blood; GPU applies full splitmix64!)
+                    step_seed = step_seed ^ (step_seed >> 12)
+                    step_seed = step_seed ^ (step_seed << 25)
+                    step_seed = step_seed ^ (step_seed >> 27)
+                    if step_seed == 0 { step_seed = 0x9e3779b97f4a7c15 }
+
+                    if creq.temperature <= 0.000001 {
+                        let tnext = spec_verify_block8(w, st, b8, plan, blk, spos, g8_ok) catch {
+                            _ => break
+                        }
+                        while accepted < 7 && tnext[accepted.to_u64()] == drafts[accepted.to_u64()] {
+                            accepted += 1
+                        }
+                        bonus = tnext[accepted.to_u64()]
+                    } else {
+                        let ver_ok = true
+                        spec_verify_block8_sampled(
+                            w, st, b8, plan, blk, dfs.d_drafts, spos, g8_ok,
+                            creq.temperature, creq.top_p, step_seed, d_acc, d_bon,
+                            mut accepted, mut bonus
+                        ) catch {
+                            _ => { ver_ok = false }
+                        }
+                        if !ver_ok { break }
+                    }
+
+                    let n_commit = accepted + 1
+                    total_acc += accepted
+                    rounds += 1
+
+                    // Emit accepted drafts + bonus token through stop-sequence holdback filter
+                    let step_reas = ""
+                    let step_cont = ""
+                    for k in 0..accepted.to_u64() {
+                        if comp_toks >= max_gen || hit_eos { break }
+                        let tk = drafts[k]
+                        comp_toks += 1
+                        let raw_c = ""
+                        process_generated_token(tok, tk, mut chan, mut u_reas, mut u_cont,
+                                                mut step_reas, mut raw_c, mut reas_toks, mut hit_eos)
+                        let emit_c = filter_stop_content(mut hold_cont, raw_c, creq.stop_seqs, max_stop_len, mut hit_eos)
+                        if emit_c.len() > 0 { step_cont.push(emit_c) }
+                    }
+                    if comp_toks < max_gen && !hit_eos {
+                        comp_toks += 1
+                        let raw_c = ""
+                        process_generated_token(tok, bonus, mut chan, mut u_reas, mut u_cont,
+                                                mut step_reas, mut raw_c, mut reas_toks, mut hit_eos)
+                        let emit_c = filter_stop_content(mut hold_cont, raw_c, creq.stop_seqs, max_stop_len, mut hit_eos)
+                        if emit_c.len() > 0 { step_cont.push(emit_c) }
+                    }
+
+                    if step_reas.len() > 0 { all_reas.push(step_reas) }
+                    if step_cont.len() > 0 { all_cont.push(step_cont) }
+                    if hit_eos { finish_reason = "stop" }
+
+                    // Flush delta immediately over SSE!
+                    if creq.stream && client_alive {
+                        if step_reas.len() > 0 {
+                            let jr = std.json.encode(step_reas)
+                            client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"reasoning_content\":$jr}", "null"))
+                        }
+                        if step_cont.len() > 0 && client_alive {
+                            let jc = std.json.encode(step_cont)
+                            client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"content\":$jc}", "null"))
+                        }
+                    }
+
+                    if comp_toks >= max_gen || hit_eos || !client_alive { break }
+
+                    // Rollback unused draft slots + commit accepted taps to DFlash2 (no host sync!)
+                    let rb_ok = true
+                    spec_rollback_to(st, spos, n_commit) catch { _ => { rb_ok = false } }
+                    if !rb_ok { break }
+                    if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 { break }
+
+                    spos += n_commit.to_i64()
+                    anchor = bonus
+                }
+
+                // Flush any remaining UTF-8 bytes + non-matching stop holdback tail
+                let tail_r = utf8_flush(mut u_reas)
+                let tail_c_raw = utf8_flush(mut u_cont)
+                if tail_c_raw.len() > 0 { hold_cont.push(tail_c_raw) }
+                let tail_c = if hold_cont.len() > 0 {
+                    let sp = if creq.stop_seqs.len() > 0 { find_earliest_stop(hold_cont, creq.stop_seqs) } else { -1 }
+                    if sp >= 0 {
+                        finish_reason = "stop"
+                        slice_str_bytes(hold_cont, 0, sp.to_u64())
+                    } else {
+                        hold_cont.clone()
+                    }
+                } else { "" }
+                if tail_r.len() > 0 {
+                    all_reas.push(tail_r)
+                    if creq.stream && client_alive {
+                        let jr = std.json.encode(tail_r)
+                        client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"reasoning_content\":$jr}", "null"))
+                    }
+                }
+                if tail_c.len() > 0 {
+                    all_cont.push(tail_c)
+                    if creq.stream && client_alive {
+                        let jc = std.json.encode(tail_c)
+                        client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{\"content\":$jc}", "null"))
+                    }
+                }
+
+                let usage_j = make_usage_json(prompt_len, comp_toks, reas_toks)
+                if creq.stream {
+                    if client_alive {
+                        let jf = std.json.encode(finish_reason)
+                        client_alive = send_str(client, make_sse_chunk(req_id, created, creq.model, "{}", jf))
+                        if creq.include_usage && client_alive {
+                            let jid = std.json.encode(req_id)
+                            let jmod = std.json.encode(creq.model)
+                            let uchunk = "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$jmod,\"choices\":[],\"usage\":$usage_j}\n\n"
+                            client_alive = send_str(client, uchunk)
+                        }
+                        if client_alive {
+                            let _ = send_str(client, "data: [DONE]\n\n")
+                        }
+                    }
+                } else {
+                    let jid = std.json.encode(req_id)
+                    let jmod = std.json.encode(creq.model)
+                    let jcont = std.json.encode(all_cont)
+                    let jf = std.json.encode(finish_reason)
+                    let msg_json = if all_reas.len() > 0 {
+                        let jreas = std.json.encode(all_reas)
+                        "{\"role\":\"assistant\",\"content\":$jcont,\"reasoning_content\":$jreas}"
+                    } else {
+                        "{\"role\":\"assistant\",\"content\":$jcont}"
+                    }
+                    let resp = "{\"id\":$jid,\"object\":\"chat.completion\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"message\":$msg_json,\"finish_reason\":$jf}],\"usage\":$usage_j}"
+                    send_json_response(client, "200 OK", resp)
+                }
+
+                let _ = std.sys.Net.shutdown_write(client) catch { _ => {} }
+                std.sys.Net.close_quiet(move client)
+
+                let t_end = BlCuda.timer_ns()
+                let dec_ms = (t_end - t_first).to_f64() / 1000000.0
+                let ttft_ms = (t_first - t_req0).to_f64() / 1000000.0
+                let tps = if dec_ms > 0.01 && comp_toks > 1 { ((comp_toks - 1).to_f64() * 1000.0) / dec_ms } else { 0.0 }
+                let mean_acc = if rounds > 0 { (total_acc + rounds).to_f64() / rounds.to_f64() } else { 1.0 }
+                std.sys.Stdio.write_out("[bloodling] #$req_seq stream=${creq.stream} T=${creq.temperature} p=$prompt_len comp=$comp_toks (reas=$reas_toks) ttft=${ttft_ms}ms dec=${tps}tok/s acc=${mean_acc} finish=$finish_reason\n")?
+            }
+        }
+    }
+
+    let _ = BlCuda.free(d_acc)
+    let _ = BlCuda.free(d_bon)
+    free_dflash_state(dfs)
+    free_dflash_weights(df)
+    free_work_bufs(b8)
+    free_work_bufs(b1)
+    free_kv_state(st)
+    free_weights(w)
+    0
+}

@@ -486,6 +486,96 @@ pub fn spec_verify_block8(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<
     out
 }
 
+// Run M=8 speculative verification AND exact GPU target-distribution sampling (greedy if temp<=0,
+// else Leviathan/Chen rejection sampling with exact top-p nucleus via Gumbel-Max).
+// Writes accepted count (0..7) and bonus/correction token without downloading logits!
+pub fn spec_verify_block8_sampled(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
+                                  blk: Vec<i64>, drafts_dev: u64, pos: i64, use_graph: bool,
+                                  temperature: f32, top_p: f32, rng_seed: u64,
+                                  d_acc_i32: u64, d_bonus_i64: u64,
+                                  mut out_accepted: i32, mut out_bonus: i64) needs { BlCuda } fails { LoadError } {
+    if BlCuda.spec_save_rings(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
+                              st.bak_k, st.bak_v, st.bak_kpos, pos) != 0 {
+        fail LoadError { msg: "spec_save_rings failed" }
+    }
+    let pos_arr: Vec<i64> = [pos]
+    let _ = BlCuda.upload_i64(b8.d_tokens, blk, 8)
+    let _ = BlCuda.upload_i64(b8.d_pos, pos_arr, 1)
+    let rc: i32 = if use_graph && b8.graph_exec != 0 {
+        BlCuda.graph_launch(b8.graph_exec)
+    } else {
+        let _ = BlCuda.set_spec_record(1)
+        let r = launch_forward_48(w, st, b8, plan)
+        let _ = BlCuda.set_spec_record(0)
+        r
+    }
+    if rc != 0 { fail LoadError { msg: "spec_verify_block8_sampled forward failed (rc=$rc)" } }
+    if BlCuda.spec_sample_block(b8.d_logits, 8, UNPADDED_VOCAB, drafts_dev,
+                                temperature, top_p, rng_seed, d_acc_i32, d_bonus_i64) != 0 {
+        fail LoadError { msg: "bl_spec_sample_block failed" }
+    }
+    let acc_vec: Vec<i32> = [0]
+    let bon_vec: Vec<i64> = [0]
+    if BlCuda.download_i32(mut acc_vec, d_acc_i32, 1) != 0 {
+        fail LoadError { msg: "download accepted failed" }
+    }
+    if BlCuda.download_i64(mut bon_vec, d_bonus_i64, 1) != 0 {
+        fail LoadError { msg: "download bonus failed" }
+    }
+    out_accepted = acc_vec[0]
+    out_bonus = bon_vec[0]
+}
+
+// Prefill a prompt and commit all target taps into DFlash2's 5-layer context KV rings.
+// Returns the first next token (sampled if temperature > 0, greedy if temperature <= 0).
+pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b8: WorkBufs,
+                                   plan: Vec<Visit>, df: DFlashWeights, dfs: DFlashState,
+                                   prompt: Vec<i64>, temperature: f32, top_p: f32, rng_seed: u64,
+                                   d_acc_i32: u64, d_bonus_i64: u64) -> i64 needs { BlCuda } fails { LoadError } {
+    let pos: i64 = 0
+    let n = prompt.len().to_i64()
+    let last_next: i64 = 0
+    let last_was_m8 = false
+    while pos + 8 <= n {
+        let chunk: Vec<i64> = []
+        for k in 0..8 { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
+        let out = step_tokens(w, st, b8, plan, chunk, pos, false)?
+        if commit_dflash_context(df, dfs, b8.d_taps, pos, 8) != 0 {
+            fail LoadError { msg: "commit_dflash_context M=8 failed" }
+        }
+        last_next = out[7]
+        last_was_m8 = true
+        pos += 8
+    }
+    while pos < n {
+        let tok: Vec<i64> = [prompt[pos.to_u64()]]
+        let out = step_tokens(w, st, b1, plan, tok, pos, false)?
+        if commit_dflash_context(df, dfs, b1.d_taps, pos, 1) != 0 {
+            fail LoadError { msg: "commit_dflash_context M=1 failed" }
+        }
+        last_next = out[0]
+        last_was_m8 = false
+        pos += 1
+    }
+    if temperature > 0.000001 {
+        let last_logits = if last_was_m8 {
+            b8.d_logits + 7 * UNPADDED_VOCAB.to_u64() * 4
+        } else {
+            b1.d_logits
+        }
+        if BlCuda.spec_sample_block(last_logits, 1, UNPADDED_VOCAB, 0,
+                                    temperature, top_p, rng_seed, d_acc_i32, d_bonus_i64) != 0 {
+            fail LoadError { msg: "prefill sample failed" }
+        }
+        let bon_vec: Vec<i64> = [0]
+        if BlCuda.download_i64(mut bon_vec, d_bonus_i64, 1) != 0 {
+            fail LoadError { msg: "download prefill sample failed" }
+        }
+        return bon_vec[0]
+    }
+    last_next
+}
+
 pub fn spec_rollback_to(st: KvState, pos: i64, n_commit: i32) needs { BlCuda } fails { LoadError } {
     if n_commit < 8 {
         if BlCuda.spec_rollback(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,

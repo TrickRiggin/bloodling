@@ -817,6 +817,178 @@ __global__ void argmax_kernel(const float *logits, int32_t M, int32_t vocab, int
     if (threadIdx.x == 0) out_tok[m] = (int64_t)si[0];
 }
 
+// ---- 9. Exact Target-Distribution Speculative Block Sampler (M=1..8, greedy or temp + top_p) ----
+__device__ __forceinline__ uint64_t bl_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ float bl_u01(uint64_t x) {
+    uint32_t hi = static_cast<uint32_t>(bl_splitmix64(x) >> 40); // 24 random bits
+    return static_cast<float>(hi) * (1.0f / 16777216.0f);        // [0, 1)
+}
+
+__global__ void spec_sample_block_kernel(const float *__restrict__ logits, int32_t M, int32_t vocab,
+                                         const int64_t *__restrict__ drafts,
+                                         float temperature, float top_p, uint64_t rng_seed,
+                                         int32_t *__restrict__ out_accepted,
+                                         int64_t *__restrict__ out_bonus) {
+    int tid = threadIdx.x;
+    __shared__ float sv[256];
+    __shared__ int32_t si[256];
+    __shared__ int32_t s_stop;
+    __shared__ float s_thr;
+    __shared__ float s_sum;
+    __shared__ float s_mx;
+    __shared__ int32_t s_argmax;
+
+    if (tid == 0) s_stop = 0;
+    __syncthreads();
+
+    bool greedy = (temperature <= 1e-6f);
+    float inv_t = greedy ? 1.0f : (1.0f / temperature);
+    float clamped_top_p = fminf(fmaxf(top_p, 1e-5f), 1.0f);
+
+    for (int s = 0; s < M; ++s) {
+        const float *row = logits + (int64_t)s * vocab;
+
+        // 1. Find row max and exact argmax (lower-id tie-break)
+        float best_v = -1e38f;
+        int32_t best_i = 0;
+        for (int i = tid; i < vocab; i += 256) {
+            float v = row[i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        sv[tid] = best_v; si[tid] = best_i;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float ov = sv[tid + stride]; int32_t oi = si[tid + stride];
+                if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) { sv[tid] = ov; si[tid] = oi; }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) { s_mx = sv[0]; s_argmax = si[0]; }
+        __syncthreads();
+        float mx = s_mx;
+        int32_t amax = s_argmax;
+
+        if (greedy) {
+            if (s < M - 1 && drafts != nullptr && drafts[s] == (int64_t)amax) {
+                continue;
+            }
+            if (tid == 0) {
+                out_accepted[0] = s;
+                out_bonus[0] = (int64_t)amax;
+            }
+            return;
+        }
+
+        // 2. Full softmax partition Z = sum_v exp((logit_v - mx) / T)
+        float lsum = 0.0f;
+        for (int i = tid; i < vocab; i += 256) {
+            lsum += expf((row[i] - mx) * inv_t);
+        }
+        sv[tid] = lsum;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) sv[tid] += sv[tid + stride];
+            __syncthreads();
+        }
+        float z_all = sv[0];
+
+        // 3. Exact top-p threshold via 18-step parallel binary search when top_p < 0.9999
+        float thr = -1e38f;
+        float z_nuc = z_all;
+        if (clamped_top_p < 0.9999f) {
+            float lo = mx - 20.0f * temperature;
+            float hi = mx;
+            for (int it = 0; it < 18; ++it) {
+                float mid = 0.5f * (lo + hi);
+                float ms = 0.0f;
+                for (int i = tid; i < vocab; i += 256) {
+                    float v = row[i];
+                    if (v >= mid) ms += expf((v - mx) * inv_t);
+                }
+                sv[tid] = ms;
+                __syncthreads();
+                for (int stride = 128; stride > 0; stride >>= 1) {
+                    if (tid < stride) sv[tid] += sv[tid + stride];
+                    __syncthreads();
+                }
+                float mass = sv[0] / z_all;
+                if (mass > clamped_top_p) lo = mid; else hi = mid;
+            }
+            thr = lo;
+            float ns = 0.0f;
+            for (int i = tid; i < vocab; i += 256) {
+                float v = row[i];
+                if (v >= thr) ns += expf((v - mx) * inv_t);
+            }
+            sv[tid] = ns;
+            __syncthreads();
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) sv[tid] += sv[tid + stride];
+                __syncthreads();
+            }
+            z_nuc = sv[0];
+        }
+        if (tid == 0) { s_thr = thr; s_sum = z_nuc; }
+        __syncthreads();
+        thr = s_thr;
+        z_nuc = s_sum;
+
+        // 4. Speculative acceptance test for slots s < M - 1: accept draft d with prob p(d)
+        int32_t exclude = -1;
+        if (s < M - 1 && drafts != nullptr) {
+            if (tid == 0) {
+                int64_t d64 = drafts[s];
+                float p_d = 0.0f;
+                if (d64 >= 0 && d64 < vocab) {
+                    float ld = row[d64];
+                    if (ld >= thr && z_nuc > 0.0f) p_d = expf((ld - mx) * inv_t) / z_nuc;
+                }
+                float u_acc = bl_u01(rng_seed ^ ((uint64_t)(s + 1) * 0x9e3779b97f4a7c15ULL));
+                s_stop = (u_acc < p_d) ? 0 : 1;
+            }
+            __syncthreads();
+            if (s_stop == 0) continue; // Accepted draft[s]! Move to next slot.
+            exclude = (int32_t)drafts[s];
+        }
+
+        // 5. Sample exact target (or residual p'(v) = p(v)/(1-p(d)) for v != exclude) via Gumbel-Max!
+        float g_best = -1e38f;
+        int32_t g_idx = -1;
+        uint64_t slot_salt = rng_seed ^ ((uint64_t)(s + 17) * 0xbf58476d1ce4e5b9ULL);
+        for (int i = tid; i < vocab; i += 256) {
+            if (i == exclude) continue;
+            float v = row[i];
+            if (v < thr) continue;
+            float u = bl_u01(slot_salt ^ ((uint64_t)i * 0x94d049bb133111ebULL));
+            u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+            float g = -logf(-logf(u));
+            float sc = (v - mx) * inv_t + g;
+            if (sc > g_best) { g_best = sc; g_idx = i; }
+        }
+        sv[tid] = g_best; si[tid] = g_idx;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float ov = sv[tid + stride]; int32_t oi = si[tid + stride];
+                if (oi >= 0 && (si[tid] < 0 || ov > sv[tid])) { sv[tid] = ov; si[tid] = oi; }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            out_accepted[0] = s;
+            out_bonus[0] = (si[0] >= 0) ? (int64_t)si[0] : (int64_t)amax;
+        }
+        return;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -980,6 +1152,22 @@ int32_t bl_argmax(uint64_t logits_f32, int32_t M, int32_t vocab, uint64_t out_to
     if (M <= 0 || vocab <= 0) return -1;
     argmax_kernel<<<M, 256, 0, bl::g_stream>>>(
         bl::as_t<const float>(logits_f32), M, vocab, bl::as_t<int64_t>(out_tokens_i64));
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int32_t bl_spec_sample_block(uint64_t logits_f32, int32_t M, int32_t vocab,
+                             uint64_t drafts_i64,
+                             float temperature, float top_p,
+                             uint64_t rng_seed,
+                             uint64_t out_accepted_i32,
+                             uint64_t out_bonus_i64) {
+    if (M <= 0 || M > 8 || vocab <= 0) return -1;
+    spec_sample_block_kernel<<<1, 256, 0, bl::g_stream>>>(
+        bl::as_t<const float>(logits_f32), M, vocab,
+        bl::as_t<const int64_t>(drafts_i64),
+        temperature, top_p, rng_seed,
+        bl::as_t<int32_t>(out_accepted_i32),
+        bl::as_t<int64_t>(out_bonus_i64));
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

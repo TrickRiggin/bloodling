@@ -491,7 +491,39 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                 let is_c = if args.len() > 7 { args[7] == "1" } else { false }
                 return cmd_spec(mdir, ddir, csv, steps, fp8, use_en, is_c)?
             }
-            std.sys.Stdio.write_out("usage: bloodling [info | verify | spec]\n")?
+            if args[0] == "tokenize" {
+                if args.len() < 3 {
+                    std.sys.Stdio.write_out("usage: bloodling tokenize <model_dir> <text>\n")?
+                    return 2
+                }
+                let tok = load_tokenizer(args[1])?
+                let ids = encode_text(tok, args[2], true)
+                let csv = ""
+                for i in 0..ids.len() {
+                    if i > 0 { csv.push(",") }
+                    csv.push("${ids[i]}")
+                }
+                std.sys.Stdio.write_out("$csv\n")?
+                return 0
+            }
+            if args[0] == "serve" {
+                if args.len() < 3 {
+                    std.sys.Stdio.write_out("usage: bloodling serve <model_dir> <dflash_dir> [port=18090] [fp8|bf16] [host=127.0.0.1] [max_ctx=16384]\n")?
+                    return 2
+                }
+                let mdir = args[1]
+                let ddir = args[2]
+                let port: u16 = if args.len() > 3 {
+                    (std.num.parse_u64(args[3]) catch { _ => 18090 }).to_u16()
+                } else { 18090 }
+                let fp8 = if args.len() > 4 { args[4] != "bf16" } else { true }
+                let host = if args.len() > 5 { args[5] } else { "127.0.0.1" }
+                let max_ctx: i32 = if args.len() > 6 {
+                    (std.num.parse_i64(args[6]) catch { _ => 16384 }).to_i32()
+                } else { 16384 }
+                return cmd_serve(mdir, ddir, host, port, fp8, max_ctx)?
+            }
+            std.sys.Stdio.write_out("usage: bloodling [info | verify | spec | tokenize | serve]\n")?
             1
         }
     }

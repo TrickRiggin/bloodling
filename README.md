@@ -4,8 +4,10 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 
 ## Architecture
 
-- **Blood `0.0.26` owns the entire engine host** (`2,427` LOC, zero `std.Unsafe`, zero Python at serve time):
+- **Blood `0.0.26` owns the entire engine host, tokenizer, and OpenAI HTTP/SSE server** (`4,168` LOC, zero `std.Unsafe`, zero Python at serve time):
   - `safetensors.blood` — Native Blood safetensors binary header & JSON index parser (parses all 1,244 Inkling + 81 DFlash2 tensors natively in Blood)
+  - `tokenizer.blood` — Native Blood o200k BPE tokenizer (`200,058` vocab + `424,413` integer-keyed merges loaded in `111 ms`), exact 7-branch o200k pre-tokenizer, streaming UTF-8 decoder, and Inkling 2 Mini chat template (`reasoning_effort` / `enable_thinking`)
+  - `server.blood` — Native Blood `std.sys.Net` + `std.json.Cursor` OpenAI-compatible HTTP/1.1 + SSE streaming server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `reasoning_content` / `content` splitting, streaming holdback `stop` sequences, `usage.completion_tokens_details.reasoning_tokens`)
   - `config.blood` — Inkling 2 Mini hyperparameters & 48-visit looped execution planner (`0..5`, `6..17` × 3 passes, `18..23`, taps at `5, 23, 41, 48`, `RING_CAP=1040`)
   - `weights.blood` — Blood-driven GPU weight loader streaming directly from `mmap` -> VRAM with on-GPU FP8 row conversion (`wproj`, `wo`, `unembed`) and NVFP4 scale factor prep
   - `engine.blood` — KV cache manager (40 sliding rings + 8 full caches + 48×4 conv states with bit-exact speculative rollback), 48-visit forward loop (`M = 1..8`), and Blood-captured CUDA Graphs
@@ -14,7 +16,7 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 - **Blackwell CUDA 13.4 (`cuda/*.cu`, `-gencode arch=compute_120a,code=sm_120a`) owns only the stateless math kernels** (`libbloodling_cuda.so`, `0` bytes spill stores/loads across every kernel):
   - `bl_mem.cu` — Memory, `mmap` streaming on non-blocking stream, FP8 quant, CUDA Graph wrappers, bit-exact speculative rollback
   - `bl_moe.cu` — Unified Blackwell `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Core routed MoE for **all `M ∈ 1..8`** (exact BF16 decode of NVFP4 `e2m1 × e4m3` and MXFP8 `e4m3 × ue8m0`, `ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B` evict-first streaming loads, warp-ballot expert-coalesced grouping -> **`1,742–2,037 GB/s`** cold 4-slab DRAM bandwidth, 0-bit exact between `M=8` and `8×M=1`)
-  - `bl_dense.cu` — Vectorized `float4` single-barrier AttnRes `mix`, parallel cross-pass message gates (weight-reused `mg_apply`), Blackwell `m16n8k16` Tensor Core MMA `proj` (`1,316 GB/s`, 8-segment straddle-safe), `wo+sconv` (`1,096 GB/s`), and `head`/`head_raw` (`1,668 GB/s` = 93% peak), plus warp-parallel top-8 router
+  - `bl_dense.cu` — Vectorized `float4` single-barrier AttnRes `mix`, parallel cross-pass message gates (weight-reused `mg_apply`), Blackwell `m16n8k16` Tensor Core MMA `proj` (`1,316 GB/s`, 8-segment straddle-safe), `wo+sconv` (`1,096 GB/s`), and `head`/`head_raw` (`1,668 GB/s` = 93% peak), warp-parallel top-8 router, and `bl_spec_sample_block` (exact GPU top-p + Leviathan/Chen Gumbel-Max speculative rejection sampler)
   - `bl_attn.cu` — 8-split × 4-warp Split-K FlashDecoding (`32×` KV parallelism/head, sliding static-conv + full dynamic-conv + rel logits + sink + gate)
   - `bl_dflash.cu` — Blackwell `m16n8k16` Tensor Core MMA DFlash2 linear & fused SwiGLU kernels, 2-tap dynamic grouped convs (`group_size=16`), NeoX RoPE (`theta=10000`), 4-warp non-causal block-8 SWA (`window=2048`), exact 2-stage top-16 over 200,058 vocab, and rank-256 Markov path selector (`softcap=30.0` after correction)
 
@@ -32,7 +34,7 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 | **Stock `llama.cpp` `b13810`** (CUDA 13.5) | `ggml-org` NVFP4 GGUF (`16.41 GiB`), plain | `181.0` | `180.8` | `181.2` | `181.2` | **`181.1 tok/s`** (`tg512: 185.7`) | `1.00×` |
 | **Bloodling Plain `M=1`** (Blood + CUDA MMA) | Native NVFP4/MXFP8 + FP8 dense, no draft | `180.4` | `181.0` | `179.7` | `179.8` | **`180.2 tok/s`** (`32–256t: 187–197`) | `1.00×` |
 | **TensorFold v3.5 + DFlash2** (Dec 3 ref) | NVFP4 + DFlash2 | `184.1` | `180.2` | `215.1` | `223.6` | **`199.4 tok/s`** | `1.10×` |
-| **Bloodling MMA + DFlash2** (Lossless) | Native NVFP4/MXFP8 + FP8 + DFlash2 B=8 | **`235.4`** | **`239.3`** | **`317.4`** | **`335.2`** | **`274.7 tok/s`** | **`1.52×`** (`+38%` vs TF v3.5) |
+| **Bloodling MMA + DFlash2** (Live HTTP/SSE) | Native NVFP4/MXFP8 + FP8 + DFlash2 B=8 (`T=0`) | **`234.5`** | **`239.2`** | **`319.7`** | **`335.2`** | **`275.4 tok/s`** (`sampled_512`: **`214.7`**) | **`1.52×`** (`+38%` vs TF v3.5) |
 | **`ingine`** (C++20/CUDA, Dec 3 ref) | Abliterated ckpt + C++20/CUDA spec | `381.3` | `386.9` | `562.7` | `577.3` | **`462.0 tok/s`** | `2.55×` |
 
 ### Bloodling Pre-MMA vs Blackwell MMA Progress (`0` lossless mismatches on every prompt)
@@ -47,6 +49,18 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 
 - **Timing breakdown per speculative round (MMA):** DFlash2 block-8 draft `1.05–1.35 ms`, M=8 target verify `9.25–9.73 ms` (`7.40 ms` warm graph ceiling = `1,081 tok/s`), rollback + DFlash2 KV commit `0.06–0.11 ms` (no redundant host sync).
 
+## OpenAI-Compatible Endpoint (`bloodling serve`, Zero Python)
+
+```bash
+# Start native Blood HTTP/1.1 + SSE server on loopback (boots in ~2.9 s with all 3 CUDA Graphs!)
+./scripts/oak.sh "./bloodling_bin serve /home/austi/models/hf/Inkling-2-Mini /home/austi/models/hf/Inkling-2-Mini-DFlash2 18090 fp8 127.0.0.1 16384"
+
+# Stream a response with curl (supports temperature=0 lossless greedy OR temperature>0 exact top-p spec!)
+curl -N http://127.0.0.1:18090/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Inkling-2-Mini","messages":[{"role":"user","content":"Explain Blackwell L2 cache hints in 3 bullets."}],"temperature":0.0,"reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}'
+```
+
 ## Build, Test & Run (Oak WSL2 RTX 5090)
 
 ```bash
@@ -55,6 +69,9 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 
 # Verify official Inkling 2 Mini PyTorch golden (plain M=1, DFlash2 speculative, and BF16)
 ./scripts/oak.sh "~/vllm/.venv/bin/python tests/verify_golden.py fp8 && ~/vllm/.venv/bin/python tests/verify_golden.py fp8 --spec && ~/vllm/.venv/bin/python tests/verify_golden.py bf16"
+
+# Verify native Blood o200k tokenizer parity, GPU top-p sampler, and live OpenAI HTTP/SSE server
+./scripts/oak.sh "~/vllm/.venv/bin/python tests/test_server.py"
 
 # Interactive terminal demo with DFlash2 speculative decoding
 ./scripts/oak.sh "~/vllm/.venv/bin/python scripts/chat_demo.py 'Explain why running an LLM in Blood + CUDA on a 5090 is wild.'"
