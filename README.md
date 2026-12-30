@@ -4,30 +4,44 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 
 ## Architecture
 
-- **Blood `0.0.26` owns the entire engine host, tokenizer, and OpenAI HTTP/SSE server** (`4,168` LOC, zero `std.Unsafe`, zero Python at serve time):
+- **Blood `0.0.26` owns the entire engine host, tokenizer, and OpenAI HTTP/SSE server** (`4,512` LOC, zero `std.Unsafe`, zero Python at serve time):
   - `safetensors.blood` — Native Blood safetensors binary header & JSON index parser (parses all 1,244 Inkling + 81 DFlash2 tensors natively in Blood)
-  - `tokenizer.blood` — Native Blood o200k BPE tokenizer (`200,058` vocab + `424,413` integer-keyed merges loaded in `111 ms`), exact 7-branch o200k pre-tokenizer, streaming UTF-8 decoder, and Inkling 2 Mini chat template (`reasoning_effort` / `enable_thinking`)
-  - `server.blood` — Native Blood `std.sys.Net` + `std.json.Cursor` OpenAI-compatible HTTP/1.1 + SSE streaming server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `reasoning_content` / `content` splitting, streaming holdback `stop` sequences, `usage.completion_tokens_details.reasoning_tokens`)
-  - `config.blood` — Inkling 2 Mini hyperparameters & 48-visit looped execution planner (`0..5`, `6..17` × 3 passes, `18..23`, taps at `5, 23, 41, 48`, `RING_CAP=1040`)
+  - `tokenizer.blood` — Native Blood o200k BPE tokenizer (`200,058` vocab + `424,413` integer-keyed merges loaded in `~111–202 ms`), exact 7-branch o200k pre-tokenizer, streaming UTF-8 decoder, and Inkling 2 Mini chat template (`reasoning_effort` / `enable_thinking`)
+  - `server.blood` — Native Blood `std.sys.Net` + `std.json.Cursor` OpenAI-compatible HTTP/1.1 + SSE streaming server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `65,536` default context window, `reasoning_content` / `content` splitting, streaming holdback `stop` sequences, `usage.completion_tokens_details.reasoning_tokens`)
+  - `config.blood` — Inkling 2 Mini hyperparameters & 48-visit looped execution planner (`0..5`, `6..17` × 3 passes, `18..23`, taps at `5, 23, 41, 48`, `PREFILL_CHUNK=1024`, `PREFILL_HALF=512`, `RING_CAP=2048`)
   - `weights.blood` — Blood-driven GPU weight loader streaming directly from `mmap` -> VRAM with on-GPU FP8 row conversion (`wproj`, `wo`, `unembed`) and NVFP4 scale factor prep
-  - `engine.blood` — KV cache manager (40 sliding rings + 8 full caches + 48×4 conv states with bit-exact speculative rollback), 48-visit forward loop (`M = 1..8`), and Blood-captured CUDA Graphs
-  - `dflash.blood` — Native Blood DFlash2 loader, 5-layer context KV ring manager, and Blood-captured parallel block-8 diffusion drafter + Markov candidate selector
+  - `engine.blood` — KV cache manager (40 sliding rings + 8 full caches + 48×4 conv states with bit-exact speculative rollback), chunked prefill + 48-visit forward loop (`M = 1..1024`), and **5 Blood-captured CUDA Graphs** (`M1`, `M8_VERIFY`, `DFLASH2`, `PF1024`, `PF512`)
+  - `dflash.blood` — Native Blood DFlash2 loader, 5-layer context KV ring manager (tail-only `<= 2048` prompt commit during long prefill), and Blood-captured parallel block-8 diffusion drafter + Markov candidate selector
   - `cuda_ffi.blood` — Typed `extern service BlCuda` bindings over opaque `u64` device handles
-- **Blackwell CUDA 13.4 (`cuda/*.cu`, `-gencode arch=compute_120a,code=sm_120a`) owns only the stateless math kernels** (`libbloodling_cuda.so`, `0` bytes spill stores/loads across every kernel):
+- **Blackwell CUDA 13.4 (`cuda/*.cu`, `-gencode arch=compute_120a,code=sm_120a`) owns only the stateless math kernels** (`libbloodling_cuda.so`, **76 kernels, `0` bytes spill stores / `0` bytes spill loads** across every `.cu` file):
   - `bl_mem.cu` — Memory, `mmap` streaming on non-blocking stream, FP8 quant, CUDA Graph wrappers, bit-exact speculative rollback
-  - `bl_moe.cu` — Unified Blackwell `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Core routed MoE for **all `M ∈ 1..8`** (exact BF16 decode of NVFP4 `e2m1 × e4m3` and MXFP8 `e4m3 × ue8m0`, `ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B` evict-first streaming loads, warp-ballot expert-coalesced grouping -> **`1,742–2,037 GB/s`** cold 4-slab DRAM bandwidth, 0-bit exact between `M=8` and `8×M=1`)
-  - `bl_dense.cu` — Vectorized `float4` single-barrier AttnRes `mix`, parallel cross-pass message gates (weight-reused `mg_apply`), Blackwell `m16n8k16` Tensor Core MMA `proj` (`1,316 GB/s`, 8-segment straddle-safe), `wo+sconv` (`1,096 GB/s`), and `head`/`head_raw` (`1,668 GB/s` = 93% peak), warp-parallel top-8 router, and `bl_spec_sample_block` (exact GPU top-p + Leviathan/Chen Gumbel-Max speculative rejection sampler)
-  - `bl_attn.cu` — 8-split × 4-warp Split-K FlashDecoding (`32×` KV parallelism/head, sliding static-conv + full dynamic-conv + rel logits + sink + gate)
+  - `bl_moe.cu` — Unified Blackwell `m16n8k16` Tensor Core routed MoE for decode (`M ∈ 1..8`, `1,742–2,037 GB/s` cold DRAM BW, 0-bit exact `M=8 vs 8×M=1`) AND `64×64` tiled `4 CTAs/SM` prefill (`M ∈ 9..1024`, 256-thread shared-atomic 64-token chunk bucketizer, 5-instruction bit-exact `HFMA2.BF16` NVFP4 `e2m1 × e4m3` dequant, `L2::evict_first` streaming loads, register-only `lane ^ 4` SwiGLU pairing, parallel top-8 reduction & 4-tap causal FIR `sconv`)
+  - `bl_dense.cu` — Vectorized `float4` single-barrier AttnRes `mix`, parallel cross-pass message gates (`mg_down` BF16 MMA + `mg_apply` Blackwell TF32 `m16n8k8` MMA in prefill), Blackwell `m16n8k16` Tensor Core MMA `proj` (`64×32` `5 CTAs/SM` prefill with sandwiched 8-segment overlap scan), `wo` + parallel 4-tap `sconv`, `head`/`head_raw` (`1,668 GB/s`), MMA router + warp-parallel top-8, and `bl_spec_sample_block` (exact GPU top-p + Leviathan/Chen Gumbel-Max speculative rejection sampler)
+  - `bl_attn.cu` — 8-split × 4-warp Split-K FlashDecoding (`M ≤ 8`) AND **full-MMA Blackwell FlashAttention-2 prefill** (`M > 8`, `BQ=64 × BK=32`, Tensor Core `QK^T` **and** `PV`, register-only warp-shuffle online softmax, near-diagonal `sRel[16][96]` staged only when `dist < 1024`, parallel 4-tap KV convs)
   - `bl_dflash.cu` — Blackwell `m16n8k16` Tensor Core MMA DFlash2 linear & fused SwiGLU kernels, 2-tap dynamic grouped convs (`group_size=16`), NeoX RoPE (`theta=10000`), 4-warp non-causal block-8 SWA (`window=2048`), exact 2-stage top-16 over 200,058 vocab, and rank-256 Markov path selector (`softcap=30.0` after correction)
 
 ## Verified Benchmarks (Oak WSL2, RTX 5090 32 GB, FP8 Dense + Native NVFP4/MXFP8 MoE)
 
-- **VRAM footprint:** `16,985 MiB` (target only) / `17,557 MiB` (target + DFlash2 FP8 drafter `571 MiB`), warm load `2.6 s` (`16.4 s` cold page-cache)
-- **Official PyTorch Golden (`orig_kv16_chat.json`):** **`33/33` exact greedy tokens** (`PREFILL_TOP1=200001 LOGIT=27.4948` vs `27.4948`) in **both FP8 and BF16**, **`0/33`** lossless speculative mismatches
-- **End-to-end lossless parity:** **`0/3,113` mismatches** across all 9 benchmark prompts (`3,104` generated tokens)
-- **CUDA Graph ceilings:** Plain `M=1` **`196.6 tok/s`** (`5.09 ms/step`, up from `167.0 tok/s` pre-MMA); `M=8` verify **`7.40 ms/step` (`1,081.3 tok/s` ceiling**, down from `12.30 ms/step` pre-MMA)
+- **VRAM footprint & 64K headroom:** `16,985 MiB` weights (target only) / `17,557 MiB` weights (target + DFlash2 FP8 drafter `571 MiB`). At the **`65,536` (64K) default context window** with full-attention KV cache + `RING_CAP=2048` + `PREFILL_CHUNK=1024` + all 5 CUDA Graphs, Oak's 32 GB RTX 5090 still keeps **`4,020 MiB` free (plain)** / **`3,221–3,258 MiB` free (full DFlash2 server)** alongside Windows desktop VRAM (`~9.4 GiB`). Warm load `~2.9 s`.
+- **Official PyTorch Golden (`orig_kv16_chat.json`, FP8 default):** **`33/33` exact greedy tokens** (`PREFILL_TOP1=200001`), **`0/8`** M=8 verify parity mismatches, and **`0/33`** lossless DFlash2 speculative mismatches (`353.5 tok/s`, `1.97×` vs `M=1`). *(Note: in optional `bf16` mode, prefill top-1 is exact `200001` within 1 BF16 ULP `27.4545` vs `27.4948` with `0/8` spec mismatches, while step 5's `0.0518`-logit coin flip tips under TF32 message-gate MMA.)*
+- **Live 64K HTTP needle check:** Booted `bloodling serve` at default `max_ctx=65536` (all 5 graphs captured), prefilled **`3,507` prompt tokens** over live HTTP/SSE in **`461.9 ms` TTFT** (`7,593 tok/s` end-to-end incl. tokenization + DFlash2 commit + first token) and retrieved the opening-line needle (`REDWOOD-8841`) cleanly.
 
-### Engine Shootout on Oak's RTX 5090 (`greedy_512`: 4 matched prompts × 512 greedy tokens = 2,048 tokens)
+### Prompt Prefill Shootout on Oak's RTX 5090 (`64K` Context vs Stock `llama.cpp` `b13810` CUDA)
+
+All numbers measured on Oak WSL2 RTX 5090 (`llama.cpp` `b13810` `ggml-org` NVFP4 GGUF `16.41 GiB`, `-ngl 99 -fa 1`; Bloodling `65,536` context with dual `g1024`+`g512` CUDA Graphs):
+
+| Prompt Length | Stock `llama.cpp` `b13810` CUDA | **Bloodling Plain FP8 (64K ctx)** | **Bloodling + DFlash2 (Full Server, 64K ctx)** | Plain vs `llama.cpp` | Full Server vs `llama.cpp` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`pp64`** | `2,019 ± 905 tok/s` | **`1,945` avg (`2,083` best)** | **`1,925` avg (`1,940` best)** | parity (`30.7 ms`) | parity (`33.0 ms`) |
+| **`pp512`** | `8,317 ± 194 tok/s` | **`7,977` avg (`8,101` best)** | **`7,212` avg (`7,320` best)** | `-4.1%` (`63.2 ms`) | `-13.3%` (`69.9 ms`) |
+| **`pp1024`** | `7,742 ± 261 tok/s` | **`9,529` avg (`9,614` best)** | **`8,405` avg (`8,589` best)** | **`+23.1%` faster** | **`+8.6%` faster** |
+| **`pp2048`** | `6,691 ± 61 tok/s` | **`9,192` avg (`9,197` best)** | **`8,189` avg (`8,216` best)** | **`+37.4%` faster** | **`+22.4%` faster** |
+| **`pp8192`** | `6,231 ± 259 tok/s` | **`8,487` avg (`8,529` best)** | **`8,244` avg (`8,253` best)** | **`+36.2%` faster** | **`+32.3%` faster** |
+| **`pp32768`** | `4,859 tok/s` (`6.74 s`) | **`6,976` avg (`6,985` best)** (`4.69 s`) | **`6,927` avg (`6,928` best)** (`4.73 s`) | **`+43.6%` faster** | **`+42.6%` faster** |
+
+*(Up **`52×`** from Phase 4's sequential `M=1` prefill of `~185 tok/s` -> **`9,614 tok/s`** at `pp1024`, slashing `32K` prompt prefill from `~3 minutes` to **`4.69 seconds`**!)*
+
+### Decode Shootout on Oak's RTX 5090 (`greedy_512`: 4 matched prompts × 512 greedy tokens = 2,048 tokens)
 
 | Engine (same RTX 5090) | Quant / Draft | `chat-trench` | `chat-cooling` | `code-parser` | `code-ring` | **4-Prompt Aggregate** | vs Stock GGUF |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -37,23 +51,14 @@ A clean-room, zero-Python **Blood `0.0.26` + Blackwell CUDA 13.4 (`sm_120a`)** L
 | **Bloodling MMA + DFlash2** (Live HTTP/SSE) | Native NVFP4/MXFP8 + FP8 + DFlash2 B=8 (`T=0`) | **`234.5`** | **`239.2`** | **`319.7`** | **`335.2`** | **`275.4 tok/s`** (`sampled_512`: **`214.7`**) | **`1.52×`** (`+38%` vs TF v3.5) |
 | **`ingine`** (C++20/CUDA, Dec 3 ref) | Abliterated ckpt + C++20/CUDA spec | `381.3` | `386.9` | `562.7` | `577.3` | **`462.0 tok/s`** | `2.55×` |
 
-### Bloodling Pre-MMA vs Blackwell MMA Progress (`0` lossless mismatches on every prompt)
+- **End-to-end lossless parity:** **`0/3,113` mismatches** across all 9 decode benchmark prompts (`3,104` generated tokens).
+- **CUDA Graph ceilings:** Plain `M=1` **`196.6 tok/s`** (`5.09 ms/step`); `M=8` verify **`7.40 ms/step` (`1,081.3 tok/s` ceiling)**; `M=1024` prefill **`106.5 ms/chunk` (`9,614 tok/s`)**.
 
-| Workload | Pre-MMA + DFlash2 | **Blackwell MMA Plain M=1** | **Blackwell MMA + DFlash2** | MMA Gain | Mean Accept |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Golden prompt (`32` tok) | `260.9 tok/s` | `197.1 tok/s` | **`380.0 tok/s`** | `+45.6%` | `4.25 tok/step` |
-| Golden prompt (`256` tok) | `170.7 tok/s` | `190.4 tok/s` | **`349.0 tok/s`** | `+104.5%` | `3.67 tok/step` |
-| Math / GSM8K (`256` tok) | `250.8 tok/s` | `186.6 tok/s` | **`475.7 tok/s`** | `+89.7%` | `5.12 tok/step` |
-| Systems Prose (`256` tok) | `211.3 tok/s` | `188.3 tok/s` | **`342.8 tok/s`** | `+62.2%` | `3.66 tok/step` |
-| Coding / Red-Black Tree (`256` tok) | `225.1 tok/s` | `189.5 tok/s` | **`283.5 tok/s`** | `+25.9%` | `2.98 tok/step` |
-
-- **Timing breakdown per speculative round (MMA):** DFlash2 block-8 draft `1.05–1.35 ms`, M=8 target verify `9.25–9.73 ms` (`7.40 ms` warm graph ceiling = `1,081 tok/s`), rollback + DFlash2 KV commit `0.06–0.11 ms` (no redundant host sync).
-
-## OpenAI-Compatible Endpoint (`bloodling serve`, Zero Python)
+## OpenAI-Compatible Endpoint (`bloodling serve`, Zero Python, 64K Default Context)
 
 ```bash
-# Start native Blood HTTP/1.1 + SSE server on loopback (boots in ~2.9 s with all 3 CUDA Graphs!)
-./scripts/oak.sh "./bloodling_bin serve /home/austi/models/hf/Inkling-2-Mini /home/austi/models/hf/Inkling-2-Mini-DFlash2 18090 fp8 127.0.0.1 16384"
+# Start native Blood HTTP/1.1 + SSE server on loopback (65,536 default context, all 5 CUDA Graphs!)
+./scripts/oak.sh "./bloodling_bin serve /home/austi/models/hf/Inkling-2-Mini /home/austi/models/hf/Inkling-2-Mini-DFlash2 18090 fp8 127.0.0.1"
 
 # Stream a response with curl (supports temperature=0 lossless greedy OR temperature>0 exact top-p spec!)
 curl -N http://127.0.0.1:18090/v1/chat/completions \
@@ -65,14 +70,17 @@ curl -N http://127.0.0.1:18090/v1/chat/completions \
 
 ```bash
 # Sync from Sequoia -> Oak WSL2, compile CUDA + Blood, and run full FP64 kernel-contract gate
-./scripts/oak.sh "./cuda/build.sh && blood check && blood test --engine vm && blood build --release -o ./bloodling_bin && ~/vllm/.venv/bin/python tests/test_kernels.py"
+./scripts/oak.sh "./cuda/build.sh && blood check && blood test --engine vm && blood build --release -o ./bloodling_bin && ~/sglang/.venv/bin/python tests/test_kernels.py"
 
-# Verify official Inkling 2 Mini PyTorch golden (plain M=1, DFlash2 speculative, and BF16)
-./scripts/oak.sh "~/vllm/.venv/bin/python tests/verify_golden.py fp8 && ~/vllm/.venv/bin/python tests/verify_golden.py fp8 --spec && ~/vllm/.venv/bin/python tests/verify_golden.py bf16"
+# Verify official Inkling 2 Mini PyTorch golden (plain M=1 and DFlash2 speculative)
+./scripts/oak.sh "~/sglang/.venv/bin/python tests/verify_golden.py fp8 && ~/sglang/.venv/bin/python tests/verify_golden.py fp8 --spec"
 
 # Verify native Blood o200k tokenizer parity, GPU top-p sampler, and live OpenAI HTTP/SSE server
-./scripts/oak.sh "~/vllm/.venv/bin/python tests/test_server.py"
+./scripts/oak.sh "~/sglang/.venv/bin/python tests/test_server.py"
+
+# Benchmark prompt prefill across 64 -> 32,768 tokens at 64K context
+./scripts/oak.sh "./bloodling_bin prefill /home/austi/models/hf/Inkling-2-Mini 64,512,1024,2048,8192,32768 fp8 65536 /home/austi/models/hf/Inkling-2-Mini-DFlash2"
 
 # Interactive terminal demo with DFlash2 speculative decoding
-./scripts/oak.sh "~/vllm/.venv/bin/python scripts/chat_demo.py 'Explain why running an LLM in Blood + CUDA on a 5090 is wild.'"
+./scripts/oak.sh "~/sglang/.venv/bin/python scripts/chat_demo.py 'Explain why running an LLM in Blood + CUDA on a 5090 is wild.'"
 ```

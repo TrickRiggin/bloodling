@@ -5,9 +5,9 @@ namespace bloodling
 
 pub struct KvState {
     pub max_ctx: i32
-    pub k_rings: Vec<u64>     // 40 sliding rings: [WINDOW, KV_DIM] BF16
+    pub k_rings: Vec<u64>     // 40 sliding rings: [RING_CAP, KV_DIM] BF16
     pub v_rings: Vec<u64>
-    pub ring_kpos: Vec<u64>   // 40 rings: [WINDOW] i64 (-1 = empty)
+    pub ring_kpos: Vec<u64>   // 40 rings: [RING_CAP] i64 (-1 = empty)
     pub k_full: Vec<u64>      // 8 full caches: [max_ctx, KV_DIM] BF16
     pub v_full: Vec<u64>
     pub conv_k: Vec<u64>      // 48 visits: [14, KV_DIM] FP32 (0..2 live state, 3..13 spec history)
@@ -77,6 +77,7 @@ pub struct WorkBufs {
     pub blk_final: u64            // [B0, B1, B2_2, E_2]
 
     pub graph_exec: u64
+    pub graph_exec_half: u64
     pub allocs: Vec<u64>
 }
 
@@ -205,7 +206,7 @@ priv fn hid_for_visit(l: i32, pass: i32, b0: u64, b1: u64, b2_0: u64, b2_1: u64,
     else { hid }
 }
 
-pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } fails { LoadError } {
+priv fn create_work_bufs_opt(m: i32, plan: Vec<Visit>, alloc_logits: bool) -> WorkBufs needs { BlCuda } fails { LoadError } {
     let allocs: Vec<u64> = []
     let mu = m.to_u64()
     let hu = H.to_u64()
@@ -214,8 +215,8 @@ pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } f
 
     let d_tokens = alloc_zero(mut allocs, mu * 8)?
     let d_pos = alloc_zero(mut allocs, 8)?
-    let d_next_tokens = alloc_zero(mut allocs, mu * 8)?
-    let d_logits = alloc_zero(mut allocs, mu * UNPADDED_VOCAB.to_u64() * 4)?
+    let d_next_tokens: u64 = if alloc_logits { alloc_zero(mut allocs, mu * 8)? } else { 0 }
+    let d_logits: u64 = if alloc_logits { alloc_zero(mut allocs, mu * UNPADDED_VOCAB.to_u64() * 4)? } else { 0 }
     let d_taps = alloc_zero(mut allocs, mu * NUM_TAPS.to_u64() * hu * 2)?
 
     let b0 = alloc_zero(mut allocs, mh_f32)?
@@ -310,12 +311,24 @@ pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } f
         blk_msg_p2: blk_msg_p2,
         blk_final: blk_final,
         graph_exec: 0,
+        graph_exec_half: 0,
         allocs: allocs,
     }
 }
 
+pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } fails { LoadError } {
+    create_work_bufs_opt(m, plan, true)?
+}
+
+// Prefill workspace up to max_m=512 WITHOUT the 410 MB [512, 200058] logits matrix (~146 MiB total!).
+// Final last-token LM head runs with M=1 directly into b1.d_logits / b1.d_next_tokens.
+pub fn create_prefill_bufs(max_m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } fails { LoadError } {
+    create_work_bufs_opt(max_m, plan, false)?
+}
+
 pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
     if b.graph_exec != 0 { let _ = BlCuda.graph_destroy(b.graph_exec) }
+    if b.graph_exec_half != 0 { let _ = BlCuda.graph_destroy(b.graph_exec_half) }
     for p in b.allocs { let _ = BlCuda.free(p) }
 }
 
@@ -446,6 +459,224 @@ pub fn launch_forward_48(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Vi
     BlCuda.argmax(b.d_logits, m, UNPADDED_VOCAB, b.d_next_tokens)
 }
 
+// High-throughput chunked prefill forward pass for arbitrary 1 <= m_chunk <= b_pf.m (up to 512).
+// Skips LM head entirely on intermediate chunks; on the final chunk computes LM head + argmax ONLY
+// for the last token (M=1) into b1.d_logits / b1.d_next_tokens!
+pub fn launch_forward_48_prefill(w: ModelWeights, st: KvState, b_pf: WorkBufs, b1: WorkBufs,
+                                 plan: Vec<Visit>, m_chunk: i32, compute_last_logits: bool) -> i32 needs { BlCuda } {
+    if m_chunk <= 0 || m_chunk > b_pf.m { return -1 }
+    let m = m_chunk
+    let slab_f32_bytes = m.to_u64() * H.to_u64() * 4
+
+    let rc0 = BlCuda.embed_norm(b_pf.d_tokens, m, w.embed, w.embed_norm, b_pf.b0)
+    if rc0 != 0 { return rc0 }
+
+    for vi in 0..NUM_VISITS.to_u64() {
+        let v = plan[vi]
+        let l = v.layer
+        let p = v.pass
+        let layer = w.layers[l.to_u64()]
+
+        let hid_dst = hid_for_visit(l, p, b_pf.b0, b_pf.b1, b_pf.b2_0, b_pf.b2_1, b_pf.b2_2, b_pf.e_2, b_pf.hid)
+        let base_ptr: u64 = if vi == 0 { b_pf.b0 } else if l == LOOP_START && p > 0 { b_pf.b1 } else { b_pf.part }
+        let write_ptr: u64 = if vi == 0 || (l == LOOP_START && p > 0) { 0 } else { b_pf.y2 }
+
+        if v.has_msgs {
+            let loop_i = (l - LOOP_START).to_u64()
+            let prev_e = e_ptr(b_pf.e_0, b_pf.e_1, b_pf.e_2, p - 1)
+            let src_base = if loop_i == 0 { b_pf.part } else { prev_e }
+            let src_write = if loop_i == 0 { b_pf.y2 } else { 0 }
+            let msg_part = if loop_i == 0 { prev_e } else { 0 }
+            let msg_blk = if p == 1 { b_pf.blk_msg_p1 } else { b_pf.blk_msg_p2 }
+            let mq_ptr = w.message_queries + loop_i * 4 * H.to_u64() * 4
+            let rcm = BlCuda.mix(msg_blk, 1, src_base, src_write, msg_part,
+                                 mq_ptr, 4, 0, 0, b_pf.msgs, 0, 0, m)
+            if rcm != 0 { return rcm }
+        }
+
+        let partial_out = if hid_dst != base_ptr { hid_dst } else { 0 }
+        let tap_ptr: u64 = if v.tap_slot >= 0 {
+            b_pf.d_taps + v.tap_slot.to_u64() * H.to_u64() * 2
+        } else { 0 }
+        let tap_stride: i64 = (NUM_TAPS * H).to_i64()
+        let attn_q = if l > 0 { layer.attn_query } else { 0 }
+        let attn_q_cnt = if l > 0 { layer.attn_query_q } else { 1 }
+
+        if v.has_msgs {
+            let rca = BlCuda.mix(b_pf.blk_tables_attn[vi], b_pf.blk_counts_attn[vi],
+                                 base_ptr, write_ptr, partial_out,
+                                 attn_q, attn_q_cnt, 0, 0, b_pf.mixf, tap_ptr, tap_stride, m)
+            if rca != 0 { return rca }
+            let h_shared: i32 = if v.is_full { 0 } else { 1 }
+            let rcg = BlCuda.message_gates(b_pf.mixf, h_shared, b_pf.msgs, 3, m,
+                                           layer.qkv_gate_down, layer.qkv_gate_forget, layer.qkv_gate_gain,
+                                           layer.attn_norm3, b_pf.xin, 0)
+            if rcg != 0 { return rcg }
+        } else {
+            let rca = BlCuda.mix(b_pf.blk_tables_attn[vi], b_pf.blk_counts_attn[vi],
+                                 base_ptr, write_ptr, partial_out,
+                                 attn_q, attn_q_cnt, layer.attn_norm3, b_pf.xin, 0, tap_ptr, tap_stride, m)
+            if rca != 0 { return rca }
+        }
+
+        let single_in = !v.is_full && !v.has_msgs
+        let seg_ptr = if v.is_full { b_pf.seg_full } else if single_in { b_pf.seg_sliding_single } else { b_pf.seg_sliding_multi }
+        let r_proj = proj_rows_for(v.is_full)
+        let rcp = BlCuda.proj(b_pf.xin, m, layer.wproj, layer.wproj_scale, r_proj, seg_ptr, num_segs_for(v.is_full), b_pf.proj_full)
+        if rcp != 0 { return rcp }
+
+        let is_full_i: i32 = if v.is_full { 1 } else { 0 }
+        let kc = if v.is_full { st.k_full[v.full_idx.to_u64()] } else { st.k_rings[v.ring_idx.to_u64()] }
+        let vc = if v.is_full { st.v_full[v.full_idx.to_u64()] } else { st.v_rings[v.ring_idx.to_u64()] }
+        let kpos = if v.is_full { 0 } else { st.ring_kpos[v.ring_idx.to_u64()] }
+        let crows = if v.is_full { st.max_ctx } else { RING_CAP }
+        let rcat = BlCuda.attn_decode(b_pf.proj_full, m, r_proj, is_full_i,
+                                      layer.q_scale, layer.r_scale, layer.rel_proj,
+                                      layer.k_conv, layer.v_conv,
+                                      st.conv_k[vi], st.conv_v[vi],
+                                      kc, vc, kpos, crows, b_pf.d_pos, 0, 0, b_pf.attn_out)
+        if rcat != 0 { return rcat }
+
+        let rcpo = BlCuda.proj_conv(b_pf.attn_out, m, layer.wo, layer.wo_scale,
+                                    layer.attn_conv, st.conv_attn[vi], b_pf.y)
+        if rcpo != 0 { return rcpo }
+
+        let mbase: u64 = if v.is_boundary { 0 } else { hid_dst }
+        if v.has_msgs {
+            let rcm2 = BlCuda.mix(b_pf.blk_tables_mlp[vi], b_pf.blk_counts_mlp[vi],
+                                  mbase, b_pf.y, b_pf.part,
+                                  layer.mlp_query, 1, 0, 0, b_pf.mixm, 0, 0, m)
+            if rcm2 != 0 { return rcm2 }
+            let rcg2 = BlCuda.message_gates(b_pf.mixm, 0, b_pf.msgs + 3 * slab_f32_bytes, 1, m,
+                                            layer.mlp_gate_down, layer.mlp_gate_forget, layer.mlp_gate_gain,
+                                            layer.mlp_norm, b_pf.xm, 0)
+            if rcg2 != 0 { return rcg2 }
+        } else {
+            let rcm2 = BlCuda.mix(b_pf.blk_tables_mlp[vi], b_pf.blk_counts_mlp[vi],
+                                  mbase, b_pf.y, b_pf.part,
+                                  layer.mlp_query, 1, layer.mlp_norm, b_pf.xm, 0, 0, 0, m)
+            if rcm2 != 0 { return rcm2 }
+        }
+
+        let rcr = BlCuda.router(b_pf.xm, m, layer.router_w, layer.router_bias, b_pf.idx, b_pf.wts)
+        if rcr != 0 { return rcr }
+        let rcu = BlCuda.moe_up(b_pf.xm, m, b_pf.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b_pf.act)
+        if rcu != 0 { return rcu }
+        let rcd = BlCuda.moe_down(b_pf.act, m, b_pf.idx, b_pf.wts, layer.w2, layer.w2_scale, layer.w2_factor,
+                                  layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b_pf.y2)
+        if rcd != 0 { return rcd }
+    }
+
+    let tap4_ptr = b_pf.d_taps + 3 * H.to_u64() * 2
+    let tap4_neg_stride: i64 = 0 - (NUM_TAPS * H).to_i64()
+    let rcf = BlCuda.mix(b_pf.blk_final, 4, b_pf.part, b_pf.y2, 0,
+                         w.final_query, 1, w.final_norm, b_pf.xf, 0, tap4_ptr, tap4_neg_stride, m)
+    if rcf != 0 { return rcf }
+
+    if compute_last_logits {
+        let last_xf = b_pf.xf + (m - 1).to_u64() * H.to_u64() * 2
+        let rch = BlCuda.head(last_xf, 1, w.unembed, w.unembed_scale, UNPADDED_VOCAB, b1.d_logits)
+        if rch != 0 { return rch }
+        return BlCuda.argmax(b1.d_logits, 1, UNPADDED_VOCAB, b1.d_next_tokens)
+    }
+    0
+}
+
+// Capture CUDA Graphs for BOTH full PREFILL_CHUNK (1024) and PREFILL_HALF (512) prefill chunks
+// sharing the exact same b_pf buffers (zero extra VRAM -> eliminates ~960 eager WSL2 launches/chunk!).
+pub fn capture_prefill_graphs(w: ModelWeights, st: KvState, mut b_pf: WorkBufs, b1: WorkBufs,
+                              plan: Vec<Visit>) -> bool needs { BlCuda } {
+    if b_pf.graph_exec != 0 {
+        let _ = BlCuda.graph_destroy(b_pf.graph_exec)
+        b_pf.graph_exec = 0
+    }
+    if b_pf.graph_exec_half != 0 {
+        let _ = BlCuda.graph_destroy(b_pf.graph_exec_half)
+        b_pf.graph_exec_half = 0
+    }
+    // Ensure lazy scratch is allocated before capture via a 1-token eager warmup
+    let _ = BlCuda.upload_i64(b_pf.d_pos, [0], 1)
+    let _ = launch_forward_48_prefill(w, st, b_pf, b1, plan, 1, false)
+    let _ = BlCuda.sync()
+
+    if b_pf.m >= PREFILL_CHUNK {
+        if BlCuda.graph_begin() == 0 {
+            let rc = launch_forward_48_prefill(w, st, b_pf, b1, plan, PREFILL_CHUNK, false)
+            let g = BlCuda.graph_end()
+            if rc == 0 && g != 0 {
+                b_pf.graph_exec = g
+            } else if g != 0 {
+                let _ = BlCuda.graph_destroy(g)
+            }
+        }
+    }
+    if b_pf.m >= PREFILL_HALF {
+        if BlCuda.graph_begin() == 0 {
+            let rc = launch_forward_48_prefill(w, st, b_pf, b1, plan, PREFILL_HALF, false)
+            let g = BlCuda.graph_end()
+            if rc == 0 && g != 0 {
+                b_pf.graph_exec_half = g
+            } else if g != 0 {
+                let _ = BlCuda.graph_destroy(g)
+            }
+        }
+    }
+    b_pf.graph_exec != 0 || b_pf.graph_exec_half != 0
+}
+
+// Run LM head + argmax ONLY on the last token of the final prefill chunk -> b1.d_logits / b1.d_next_tokens.
+priv fn prefill_last_head(w: ModelWeights, b_pf: WorkBufs, b1: WorkBufs, last_m: i32) -> i32 needs { BlCuda } {
+    let last_xf = b_pf.xf + (last_m - 1).to_u64() * H.to_u64() * 2
+    let rch = BlCuda.head(last_xf, 1, w.unembed, w.unembed_scale, UNPADDED_VOCAB, b1.d_logits)
+    if rch != 0 { return rch }
+    BlCuda.argmax(b1.d_logits, 1, UNPADDED_VOCAB, b1.d_next_tokens)
+}
+
+// Chunked prefill (1024-token & 512-token CUDA Graphs + eager tail) without DFlash2 context commits.
+// Returns the last token's greedy next token (with b1.d_logits populated for M=1).
+pub fn prefill_prompt_chunked(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs,
+                              plan: Vec<Visit>, prompt: Vec<i64>) -> i64 needs { BlCuda } fails { LoadError } {
+    let n = prompt.len().to_i64()
+    if n <= 0 { fail LoadError { msg: "prefill_prompt_chunked: empty prompt" } }
+    let pos: i64 = 0
+    let last_m: i32 = 1
+    while pos < n {
+        let rem = n - pos
+        let m_chunk: i32 = if rem >= PREFILL_CHUNK.to_i64() && b_pf.m >= PREFILL_CHUNK {
+            PREFILL_CHUNK
+        } else if rem >= PREFILL_HALF.to_i64() && b_pf.m >= PREFILL_HALF && b_pf.graph_exec_half != 0 {
+            PREFILL_HALF
+        } else if rem > b_pf.m.to_i64() {
+            b_pf.m
+        } else {
+            rem.to_i32()
+        }
+        let chunk: Vec<i64> = []
+        for k in 0..m_chunk.to_u64() { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
+        let pos_arr: Vec<i64> = [pos]
+        let _ = BlCuda.upload_i64(b_pf.d_tokens, chunk, m_chunk.to_i64())
+        let _ = BlCuda.upload_i64(b_pf.d_pos, pos_arr, 1)
+        let rc: i32 = if m_chunk == PREFILL_CHUNK && b_pf.graph_exec != 0 {
+            BlCuda.graph_launch(b_pf.graph_exec)
+        } else if m_chunk == PREFILL_HALF && b_pf.graph_exec_half != 0 {
+            BlCuda.graph_launch(b_pf.graph_exec_half)
+        } else {
+            launch_forward_48_prefill(w, st, b_pf, b1, plan, m_chunk, false)
+        }
+        if rc != 0 { fail LoadError { msg: "prefill_prompt_chunked failed at pos=$pos m=$m_chunk (rc=$rc)" } }
+        last_m = m_chunk
+        pos += m_chunk.to_i64()
+    }
+    if prefill_last_head(w, b_pf, b1, last_m) != 0 {
+        fail LoadError { msg: "prefill_prompt_chunked: final LM head failed" }
+    }
+    let out: Vec<i64> = [0]
+    if BlCuda.download_i64(mut out, b1.d_next_tokens, 1) != 0 {
+        fail LoadError { msg: "prefill_prompt_chunked: download next_token failed" }
+    }
+    out[0]
+}
+
 pub fn capture_decode_graph(w: ModelWeights, st: KvState, mut b: WorkBufs, plan: Vec<Visit>) -> bool needs { BlCuda } {
     if b.graph_exec != 0 {
         let _ = BlCuda.graph_destroy(b.graph_exec)
@@ -526,44 +757,67 @@ pub fn spec_verify_block8_sampled(w: ModelWeights, st: KvState, b8: WorkBufs, pl
     out_bonus = bon_vec[0]
 }
 
-// Prefill a prompt and commit all target taps into DFlash2's 5-layer context KV rings.
+// Chunked prefill (1024/512 CUDA Graphs + eager tail) + DFlash2 context ring commit
+// (only committing the final <= DF_RING=2048 prompt positions that fit in DFlash2's SWA rings!).
 // Returns the first next token (sampled if temperature > 0, greedy if temperature <= 0).
-pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b8: WorkBufs,
+pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs,
                                    plan: Vec<Visit>, df: DFlashWeights, dfs: DFlashState,
                                    prompt: Vec<i64>, temperature: f32, top_p: f32, rng_seed: u64,
                                    d_acc_i32: u64, d_bonus_i64: u64) -> i64 needs { BlCuda } fails { LoadError } {
-    let pos: i64 = 0
     let n = prompt.len().to_i64()
-    let last_next: i64 = 0
-    let last_was_m8 = false
-    while pos + 8 <= n {
-        let chunk: Vec<i64> = []
-        for k in 0..8 { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
-        let out = step_tokens(w, st, b8, plan, chunk, pos, false)?
-        if commit_dflash_context(df, dfs, b8.d_taps, pos, 8) != 0 {
-            fail LoadError { msg: "commit_dflash_context M=8 failed" }
-        }
-        last_next = out[7]
-        last_was_m8 = true
-        pos += 8
-    }
+    if n <= 0 { fail LoadError { msg: "prefill_with_dflash_sampled: empty prompt" } }
+    let df_start: i64 = if n > DF_RING.to_i64() { n - DF_RING.to_i64() } else { 0 }
+    let pos: i64 = 0
+    let last_m: i32 = 1
     while pos < n {
-        let tok: Vec<i64> = [prompt[pos.to_u64()]]
-        let out = step_tokens(w, st, b1, plan, tok, pos, false)?
-        if commit_dflash_context(df, dfs, b1.d_taps, pos, 1) != 0 {
-            fail LoadError { msg: "commit_dflash_context M=1 failed" }
-        }
-        last_next = out[0]
-        last_was_m8 = false
-        pos += 1
-    }
-    if temperature > 0.000001 {
-        let last_logits = if last_was_m8 {
-            b8.d_logits + 7 * UNPADDED_VOCAB.to_u64() * 4
+        let rem = n - pos
+        let m_chunk: i32 = if rem >= PREFILL_CHUNK.to_i64() && b_pf.m >= PREFILL_CHUNK {
+            PREFILL_CHUNK
+        } else if rem >= PREFILL_HALF.to_i64() && b_pf.m >= PREFILL_HALF && b_pf.graph_exec_half != 0 {
+            PREFILL_HALF
+        } else if rem > b_pf.m.to_i64() {
+            b_pf.m
         } else {
-            b1.d_logits
+            rem.to_i32()
         }
-        if BlCuda.spec_sample_block(last_logits, 1, UNPADDED_VOCAB, 0,
+        let chunk: Vec<i64> = []
+        for k in 0..m_chunk.to_u64() { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
+        let pos_arr: Vec<i64> = [pos]
+        let _ = BlCuda.upload_i64(b_pf.d_tokens, chunk, m_chunk.to_i64())
+        let _ = BlCuda.upload_i64(b_pf.d_pos, pos_arr, 1)
+        let rc: i32 = if m_chunk == PREFILL_CHUNK && b_pf.graph_exec != 0 {
+            BlCuda.graph_launch(b_pf.graph_exec)
+        } else if m_chunk == PREFILL_HALF && b_pf.graph_exec_half != 0 {
+            BlCuda.graph_launch(b_pf.graph_exec_half)
+        } else {
+            launch_forward_48_prefill(w, st, b_pf, b1, plan, m_chunk, false)
+        }
+        if rc != 0 { fail LoadError { msg: "prefill_with_dflash_sampled forward failed at pos=$pos m=$m_chunk (rc=$rc)" } }
+
+        let c_end = pos + m_chunk.to_i64()
+        if c_end > df_start {
+            let c_beg = if pos > df_start { pos } else { df_start }
+            let cur = c_beg
+            while cur < c_end {
+                let rem_df = c_end - cur
+                let take: i32 = if rem_df > 8 { 8 } else { rem_df.to_i32() }
+                let local_off = (cur - pos).to_u64()
+                let tap_off = b_pf.d_taps + local_off * (NUM_TAPS * H).to_u64() * 2
+                if commit_dflash_context(df, dfs, tap_off, cur, take) != 0 {
+                    fail LoadError { msg: "commit_dflash_context chunked failed at pos=$cur take=$take" }
+                }
+                cur += take.to_i64()
+            }
+        }
+        last_m = m_chunk
+        pos = c_end
+    }
+    if prefill_last_head(w, b_pf, b1, last_m) != 0 {
+        fail LoadError { msg: "prefill_with_dflash_sampled: final LM head failed" }
+    }
+
+    if temperature > 0.000001 {
+        if BlCuda.spec_sample_block(b1.d_logits, 1, UNPADDED_VOCAB, 0,
                                     temperature, top_p, rng_seed, d_acc_i32, d_bonus_i64) != 0 {
             fail LoadError { msg: "prefill sample failed" }
         }
@@ -573,7 +827,11 @@ pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b
         }
         return bon_vec[0]
     }
-    last_next
+    let out: Vec<i64> = [0]
+    if BlCuda.download_i64(mut out, b1.d_next_tokens, 1) != 0 {
+        fail LoadError { msg: "prefill download next_token failed" }
+    }
+    out[0]
 }
 
 pub fn spec_rollback_to(st: KvState, pos: i64, n_commit: i32) needs { BlCuda } fails { LoadError } {

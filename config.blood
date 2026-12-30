@@ -11,7 +11,9 @@ pub const KV_DIM: i32 = 1024
 pub const D_REL: i32 = 16
 pub const REL_EXTENT: i32 = 1024
 pub const WINDOW: i32 = 1024
-pub const RING_CAP: i32 = 1040 // >= WINDOW + 8 so M=8 verify never overwrites in-window keys on wraparound!
+pub const PREFILL_CHUNK: i32 = 1024
+pub const PREFILL_HALF: i32 = 512
+pub const RING_CAP: i32 = 2048 // == WINDOW (1024) + PREFILL_CHUNK (1024), power-of-2 ring wrap!
 pub const INTER: i32 = 1152
 pub const EXPERTS: i32 = 128
 pub const TOP_K: i32 = 8

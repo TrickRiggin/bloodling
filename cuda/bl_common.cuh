@@ -21,7 +21,8 @@ constexpr int KV_DIM = KV_HEADS * HEAD_DIM;   // 1024
 constexpr int D_REL = 16;
 constexpr int REL_EXTENT = 1024;
 constexpr int WINDOW = 1024;
-constexpr int RING_CAP = 1040; // >= WINDOW + 8 so M=8 verify never overwrites in-window keys!
+constexpr int MAX_PREFILL_M = 1024;
+constexpr int RING_CAP = 2048; // == WINDOW (1024) + MAX_PREFILL_M (1024), power-of-2 so p % RING_CAP is p & 2047!
 constexpr int EXPERTS = 128;
 constexpr int TOP_K = 8;
 constexpr int INTER = 1152;
@@ -121,6 +122,13 @@ __device__ __forceinline__ uint4 ld_stream256(const void *p, uint64_t pol) {
     return v;
 }
 
+__device__ __forceinline__ uint2 ld_u64_evict(const void *p, uint64_t pol) {
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+    return v;
+}
+
 __device__ __forceinline__ uint16_t ld_u16_evict(const void *p, uint64_t pol) {
     uint16_t v;
     asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
@@ -146,6 +154,23 @@ __device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t byte_val) {
     uint32_t u;
     memcpy(&u, &hr, 4);
     return u;
+}
+
+// 100% bit-exact FP4 E2M1 pair * FP8 scale -> BF16x2 in 5 instructions (CVT + SHR + IADD + HFMA2.BF16 + LOP3)!
+// Non-zero E2M1 in FP16 sits in [0.5..6.0] (bits 8..0 == 0), so ((u & 0x7FE07FE0) >> 3) + 0x38003800
+// maps ±0 -> +2^-15 and ±m -> +m exact in BF16. One HFMA2(a, sc, -2^-15*sc) cancels 0 exact and leaves
+// all m>=0.5 bit-identical (2^-15 is 32x below BF16 half-ULP), then XOR restores the exact sign bit!
+__device__ __forceinline__ uint32_t e2m1x2_scaled_bf16x2(uint32_t byte_val,
+                                                         __nv_bfloat162 sc2,
+                                                         __nv_bfloat162 neg_eps_sc2) {
+    uint32_t u = e2m1x2_to_f16x2(byte_val);
+    uint32_t a_u = ((u & 0x7FE07FE0u) >> 3) + 0x38003800u;
+    __nv_bfloat162 a;
+    memcpy(&a, &a_u, 4);
+    __nv_bfloat162 r = __hfma2(a, sc2, neg_eps_sc2);
+    uint32_t r_u;
+    memcpy(&r_u, &r, 4);
+    return r_u ^ (u & 0x80008000u);
 }
 
 // Scale packed FP16x2 -> packed BF16x2 (exact for e2m1*e4m3 and e4m3*ue8m0!)
@@ -177,6 +202,62 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float (&d)[4],
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Blackwell Tensor Core mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+// Exact for NVFP4 (e2m1 * e4m3 fits losslessly in 11-bit FP16 mantissa!) with 1-cycle __hmul2 scaling!
+__device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4],
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Blackwell Tensor Core mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 (10-bit mantissa FP32 MMA!)
+__device__ __forceinline__ uint32_t f32_to_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void mma_tf32_m16n8k8(float (&d)[4],
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// 1-instruction FP16x2 scale (NVFP4 e2m1*e4m3 exact!) and BF16x2 scale (MXFP8 e4m3*ue8m0 exact!)
+__device__ __forceinline__ uint32_t f16x2_mul_u32(uint32_t a_u, __half2 sc2) {
+    __half2 a;
+    memcpy(&a, &a_u, 4);
+    __half2 r = __hmul2(a, sc2);
+    uint32_t u;
+    memcpy(&u, &r, 4);
+    return u;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_mul_u32(uint32_t a_u, __nv_bfloat162 sc2) {
+    __nv_bfloat162 a;
+    memcpy(&a, &a_u, 4);
+    __nv_bfloat162 r = __hmul2(a, sc2);
+    uint32_t u;
+    memcpy(&u, &r, 4);
+    return u;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2_u32(uint32_t b_u) {
+    __nv_bfloat162 b;
+    memcpy(&b, &b_u, 4);
+    float2 f = __bfloat1622float2(b);
+    __half2 h = __float22half2_rn(f);
+    uint32_t u;
+    memcpy(&u, &h, 4);
+    return u;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

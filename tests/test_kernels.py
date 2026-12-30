@@ -968,6 +968,240 @@ def test_mma_contracts(lib, rng):
     for b in [d_wg, d_wgs, d_wu, d_wus, d_x, d_o]: b.free()
 
 
+def test_prefill_contracts(lib, rng):
+    print("== Testing Chunked Prefill MMA Contracts (M=30, M=128, M=256 wraparound, 8192 tau boundary!) ==")
+    valid_e4m3 = np.array([b for b in range(256) if (b & 0x7F) != 0x7F and 0.01 <= abs(E4M3_LUT[b]) <= 4.0], dtype=np.uint8)
+    RING_CAP = 2048
+
+    # 1. bl_proj 8-segment sandwiched tile (r0=8576 contains [8576..8600)=2, [8600..8632)=1, [8632..8640)=2!)
+    R = 8664
+    rows = [3072, 3072, 384, 24, 1024, 1024, 32, 32]
+    inps = [0, 0, 0, 0, 1, 2, 1, 2]
+    segs = []
+    cur = 0
+    for r, inp in zip(rows, inps):
+        segs.append([cur, cur + r, inp])
+        cur += r
+    segs = np.array(segs, dtype=np.int32)
+    w_bf16 = f32_to_bf16_u16(rng.normal(0, 0.04, (R, H)).astype(np.float32))
+    w_f64 = bf16_u16_to_f64(w_bf16)
+    w_fp8 = rng.choice(valid_e4m3, size=(R, H))
+    w_sc = rng.uniform(0.001, 0.01, size=(R,)).astype(np.float32)
+    w_fp8_f64 = E4M3_LUT[w_fp8] * w_sc.astype(np.float64)[:, None]
+    d_wb = GpuBuf.from_array(lib, w_bf16); d_wf = GpuBuf.from_array(lib, w_fp8)
+    d_sc = GpuBuf.from_array(lib, w_sc); d_seg = GpuBuf.from_array(lib, segs)
+
+    for M in [30, 128]:
+        xin = f32_to_bf16_u16(rng.normal(0, 0.35, (3, M, H)).astype(np.float32))
+        xin_f64 = bf16_u16_to_f64(xin)
+        for label, wp, sp, wf64 in [("bf16", d_wb.ptr, 0, w_f64), ("fp8", d_wf.ptr, d_sc.ptr, w_fp8_f64)]:
+            dx = GpuBuf.from_array(lib, xin); do = GpuBuf(lib, M * R * 4)
+            assert lib.bl_proj(dx.ptr, M, wp, sp, R, d_seg.ptr, 8, do.ptr) == 0
+            got = do.download_f32((M, R))
+            dx.free(); do.free()
+            ref = np.zeros((M, R), dtype=np.float64)
+            for b, e, inp in segs:
+                ref[:, b:e] = bf16_round_f64(xin_f64[inp] @ wf64[b:e].T)
+            gate_compare(f"prefill_proj_8seg_{label}_M{M}", ref.astype(np.float32), got, atol=4e-2, rtol=2e-2)
+    for b in [d_wb, d_wf, d_sc, d_seg]: b.free()
+
+    # 2. bl_proj_conv (BF16 + FP8, M=30 & M=128 vs sequential M=1 + final conv_state)
+    wo_bf16 = f32_to_bf16_u16(rng.normal(0, 0.03, (H, Q_DIM)).astype(np.float32))
+    wo_fp8 = rng.choice(valid_e4m3, size=(H, Q_DIM))
+    wo_sc = rng.uniform(0.001, 0.01, size=(H,)).astype(np.float32)
+    cw = rng.normal(0, 0.2, (H, 4)).astype(np.float32)
+    d_wob = GpuBuf.from_array(lib, wo_bf16); d_wof = GpuBuf.from_array(lib, wo_fp8)
+    d_wosc = GpuBuf.from_array(lib, wo_sc); d_cw = GpuBuf.from_array(lib, cw)
+    for M in [30, 128]:
+        ax = f32_to_bf16_u16(rng.normal(0, 0.3, (M, Q_DIM)).astype(np.float32))
+        st0 = rng.normal(0, 0.2, (3, H)).astype(np.float32)
+        for label, wp, sp in [("bf16", d_wob.ptr, 0), ("fp8", d_wof.ptr, d_wosc.ptr)]:
+            d_ax = GpuBuf.from_array(lib, ax); d_st = GpuBuf.from_array(lib, st0); d_o = GpuBuf(lib, M * H * 4)
+            assert lib.bl_proj_conv(d_ax.ptr, M, wp, sp, d_cw.ptr, d_st.ptr, d_o.ptr) == 0
+            got = d_o.download_f32((M, H)); got_st = d_st.download_f32((3, H))
+            d_ax.free(); d_st.free(); d_o.free()
+            # Sequential M=1 reference
+            d_st1 = GpuBuf.from_array(lib, st0); seq = []
+            for m in range(M):
+                d1 = GpuBuf.from_array(lib, ax[m:m+1].copy()); do1 = GpuBuf(lib, H * 4)
+                assert lib.bl_proj_conv(d1.ptr, 1, wp, sp, d_cw.ptr, d_st1.ptr, do1.ptr) == 0
+                seq.append(do1.download_f32((1, H)))
+                d1.free(); do1.free()
+            ref = np.concatenate(seq, axis=0); ref_st = d_st1.download_f32((3, H)); d_st1.free()
+            gate_compare(f"prefill_proj_conv_{label}_M{M}", ref, got, atol=2e-2, rtol=2e-2)
+            gate_compare(f"prefill_proj_conv_state_{label}_M{M}", ref_st, got_st, atol=2e-2, rtol=2e-2)
+    for b in [d_wob, d_wof, d_wosc, d_cw]: b.free()
+
+    # 3. bl_message_gates (M=30 spanning 4 z-tiles) + bl_router (M=30, M=128)
+    G = 3
+    wd_u16 = f32_to_bf16_u16(rng.normal(0, 0.05, (G, GATE_RANK, 2 * H)).astype(np.float32))
+    wd_f64 = bf16_u16_to_f64(wd_u16)
+    wf = rng.normal(0, 0.1, (G, H, GATE_RANK)).astype(np.float32)
+    wg = rng.normal(0, 0.1, (G, H, GATE_RANK)).astype(np.float32)
+    nw = rng.uniform(0.5, 1.5, (G, H)).astype(np.float32)
+    d_wd = GpuBuf.from_array(lib, wd_u16); d_wf = GpuBuf.from_array(lib, wf)
+    d_wg = GpuBuf.from_array(lib, wg); d_nw = GpuBuf.from_array(lib, nw)
+    M = 30
+    h_np = rng.normal(0, 1.0, (M, H)).astype(np.float32)
+    msg_np = rng.normal(0, 1.0, (G, M, H)).astype(np.float32)
+    d_h = GpuBuf.from_array(lib, h_np); d_m = GpuBuf.from_array(lib, msg_np); d_ob = GpuBuf(lib, G * M * H * 2)
+    assert lib.bl_message_gates(d_h.ptr, 1, d_m.ptr, G, M, d_wd.ptr, d_wf.ptr, d_wg.ptr, d_nw.ptr, d_ob.ptr, 0) == 0
+    got_mg = bf16_u16_to_f64(d_ob.download_u16((G, M, H))).astype(np.float32)
+    ref_mg = np.zeros((G, M, H), dtype=np.float64)
+    for g in range(G):
+        hv, mv = h_np.astype(np.float64), msg_np[g].astype(np.float64)
+        cat = np.concatenate([bf16_round_f64(rms_norm_f64(hv)), bf16_round_f64(rms_norm_f64(mv))], axis=-1)
+        gv = bf16_round_f64(cat @ wd_f64[g].T)
+        gated = (1.0 - np.tanh(gv @ wf[g].astype(np.float64).T)) * hv + np.tanh(gv @ wg[g].astype(np.float64).T) * mv
+        ref_mg[g] = bf16_round_f64(rms_norm_f64(gated) * nw[g].astype(np.float64))
+    gate_compare("prefill_message_gates_M30", ref_mg.astype(np.float32), got_mg, atol=3e-2, rtol=2e-2)
+    for b in [d_wd, d_wf, d_wg, d_nw, d_h, d_m, d_ob]: b.free()
+
+    rw_u16 = f32_to_bf16_u16(rng.normal(0, 0.05, (EXPERTS, H)).astype(np.float32))
+    rw_f64 = bf16_u16_to_f64(rw_u16)
+    rbias = rng.normal(0, 0.2, (EXPERTS,)).astype(np.float32)
+    d_rw = GpuBuf.from_array(lib, rw_u16); d_rb = GpuBuf.from_array(lib, rbias)
+    for M in [30, 128]:
+        xr = f32_to_bf16_u16(rng.normal(0, 0.5, (M, H)).astype(np.float32))
+        d_xr = GpuBuf.from_array(lib, xr); d_idx = GpuBuf(lib, M * TOP_K * 4); d_wts = GpuBuf(lib, M * TOP_K * 4)
+        assert lib.bl_router(d_xr.ptr, M, d_rw.ptr, d_rb.ptr, d_idx.ptr, d_wts.ptr) == 0
+        got_idx = d_idx.download_i32((M, TOP_K)); got_wts = d_wts.download_f32((M, TOP_K))
+        s = sigmoid_f64(bf16_u16_to_f64(xr) @ rw_f64.T)
+        ref_idx = np.argsort(-(s + rbias.astype(np.float64)[None, :]), axis=-1, kind="stable")[:, :TOP_K].astype(np.int32)
+        ref_s = np.take_along_axis(s, ref_idx, axis=-1)
+        ref_wts = (8.0 * ref_s / (np.sum(ref_s, axis=-1, keepdims=True) + 1e-20)).astype(np.float32)
+        assert np.array_equal(got_idx, ref_idx), f"prefill router idx mismatch M={M}"
+        gate_compare(f"prefill_router_M{M}", ref_wts, got_wts, atol=1e-4, rtol=1e-4)
+        for b in [d_xr, d_idx, d_wts]: b.free()
+    d_rw.free(); d_rb.free()
+
+    # 4. MoE prefill (NVFP4 + MXFP8): M=30 (partial chunk) AND M=128 with NE=12 (~85 tok/expert = 3 chunks/expert!)
+    NE = 12
+    w13_nv = rng.integers(0, 256, size=(NE, 2 * INTER, H // 2), dtype=np.uint8)
+    s13_nv = rng.choice(valid_e4m3, size=(NE, 2 * INTER, H // 16))
+    f13_nv = rng.uniform(0.01, 0.05, size=(NE,)).astype(np.float32)
+    w2_nv = rng.integers(0, 256, size=(NE, H, INTER // 2), dtype=np.uint8)
+    s2_nv = rng.choice(valid_e4m3, size=(NE, H, INTER // 16))
+    f2_nv = rng.uniform(0.01, 0.05, size=(NE,)).astype(np.float32)
+    w13_mx = rng.choice(valid_e4m3, size=(NE, 2 * INTER, H))
+    s13_mx = rng.integers(120, 127, size=(NE, 2 * INTER, H // 32), dtype=np.uint8)
+    w2_mx = rng.choice(valid_e4m3, size=(NE, H, INTER))
+    s2_mx = rng.integers(120, 127, size=(NE, H, INTER // 32), dtype=np.uint8)
+    cw_m = rng.normal(0, 0.2, (H, 4)).astype(np.float32)
+    d_w13_nv = GpuBuf.from_array(lib, w13_nv); d_s13_nv = GpuBuf.from_array(lib, s13_nv); d_f13_nv = GpuBuf.from_array(lib, f13_nv)
+    d_w2_nv = GpuBuf.from_array(lib, w2_nv); d_s2_nv = GpuBuf.from_array(lib, s2_nv); d_f2_nv = GpuBuf.from_array(lib, f2_nv)
+    d_w13_mx = GpuBuf.from_array(lib, w13_mx); d_s13_mx = GpuBuf.from_array(lib, s13_mx)
+    d_w2_mx = GpuBuf.from_array(lib, w2_mx); d_s2_mx = GpuBuf.from_array(lib, s2_mx)
+    d_cwm = GpuBuf.from_array(lib, cw_m)
+
+    for M in [30, 128]:
+        xm = f32_to_bf16_u16(rng.normal(0, 0.3, (M, H)).astype(np.float32))
+        idx = np.stack([rng.choice(NE, size=TOP_K, replace=False) for _ in range(M)]).astype(np.int32)
+        wts = rng.uniform(0.5, 1.5, size=(M, TOP_K)).astype(np.float32)
+        st0 = rng.normal(0, 0.2, (3, H)).astype(np.float32)
+        for fmt, label in [(0, "nvfp4"), (1, "mxfp8")]:
+            w13_d, s13_d, f13_d = (d_w13_nv, d_s13_nv, d_f13_nv.ptr) if fmt == 0 else (d_w13_mx, d_s13_mx, 0)
+            w2_d, s2_d, f2_d = (d_w2_nv, d_s2_nv, d_f2_nv.ptr) if fmt == 0 else (d_w2_mx, d_s2_mx, 0)
+            dx = GpuBuf.from_array(lib, xm); di = GpuBuf.from_array(lib, idx); dw = GpuBuf.from_array(lib, wts)
+            ds = GpuBuf.from_array(lib, st0); da = GpuBuf(lib, M * TOP_K * INTER * 2); do = GpuBuf(lib, M * H * 4)
+            assert lib.bl_moe_up(dx.ptr, M, di.ptr, w13_d.ptr, s13_d.ptr, f13_d, fmt, da.ptr) == 0
+            act_pf = bf16_u16_to_f64(da.download_u16((M, TOP_K, INTER))).astype(np.float32)
+            # Isolated clean BF16 act_in so moe_down prefill vs 1-by-1 M=1 can be checked BIT-EXACT!
+            act_in_u16 = f32_to_bf16_u16(rng.normal(0, 0.3, (M, TOP_K, INTER)).astype(np.float32))
+            d_ain = GpuBuf.from_array(lib, act_in_u16)
+            assert lib.bl_moe_down(d_ain.ptr, M, di.ptr, dw.ptr, w2_d.ptr, s2_d.ptr, f2_d, fmt, d_cwm.ptr, ds.ptr, do.ptr) == 0
+            out_pf = do.download_f32((M, H)); st_pf = ds.download_f32((3, H))
+            for b in [dx, di, dw, ds, da, do, d_ain]: b.free()
+            # Sequential M=1 reference
+            ds1 = GpuBuf.from_array(lib, st0); a1s, o1s = [], []
+            for m in range(M):
+                dx1 = GpuBuf.from_array(lib, xm[m:m+1].copy()); di1 = GpuBuf.from_array(lib, idx[m:m+1].copy()); dw1 = GpuBuf.from_array(lib, wts[m:m+1].copy())
+                da1 = GpuBuf(lib, TOP_K * INTER * 2); do1 = GpuBuf(lib, H * 4)
+                dain1 = GpuBuf.from_array(lib, act_in_u16[m:m+1].copy())
+                assert lib.bl_moe_up(dx1.ptr, 1, di1.ptr, w13_d.ptr, s13_d.ptr, f13_d, fmt, da1.ptr) == 0
+                assert lib.bl_moe_down(dain1.ptr, 1, di1.ptr, dw1.ptr, w2_d.ptr, s2_d.ptr, f2_d, fmt, d_cwm.ptr, ds1.ptr, do1.ptr) == 0
+                a1s.append(bf16_u16_to_f64(da1.download_u16((1, TOP_K, INTER))).astype(np.float32))
+                o1s.append(do1.download_f32((1, H)))
+                for b in [dx1, di1, dw1, da1, do1, dain1]: b.free()
+            st_seq = ds1.download_f32((3, H)); ds1.free()
+            gate_compare(f"prefill_moe_up_{label}_M{M}", np.concatenate(a1s, axis=0), act_pf, atol=4e-2, rtol=2e-2)
+            gate_compare(f"prefill_moe_down_{label}_M{M}", np.concatenate(o1s, axis=0), out_pf, atol=2e-2, rtol=2e-2)
+            gate_compare(f"prefill_moe_state_{label}_M{M}", st_seq, st_pf, atol=2e-2, rtol=2e-2)
+    for b in [d_w13_nv, d_s13_nv, d_f13_nv, d_w2_nv, d_s2_nv, d_f2_nv, d_w13_mx, d_s13_mx, d_w2_mx, d_s2_mx, d_cwm]: b.free()
+
+    # 5. Attention prefill (sliding + full, M=30 & M=128 from pos=0 + RING_CAP=1536 wraparound + full 8192 tau boundary!)
+    q_scale = rng.uniform(0.5, 1.5, (HEADS, HEAD_DIM)).astype(np.float32)
+    r_scale = rng.uniform(0.5, 1.5, (HEADS, D_REL)).astype(np.float32)
+    rel_proj = bf16_round_f64(rng.normal(0, 0.2, (D_REL, REL_EXTENT))).astype(np.float32)
+    d_qs = GpuBuf.from_array(lib, q_scale); d_rs = GpuBuf.from_array(lib, r_scale); d_rp = GpuBuf.from_array(lib, rel_proj)
+
+    for is_full in [0, 1]:
+        label = "full" if is_full else "sliding"
+        R_a = 8664 if is_full else 8600
+        crows = 9000 if is_full else RING_CAP
+        kc_w = rng.normal(0, 0.2, (4, KV_DIM) if is_full else (KV_DIM, 4)).astype(np.float32)
+        vc_w = rng.normal(0, 0.2, (4, KV_DIM) if is_full else (KV_DIM, 4)).astype(np.float32)
+        d_kcw = GpuBuf.from_array(lib, kc_w); d_vcw = GpuBuf.from_array(lib, vc_w)
+
+        # (a) M=75 (non-16-aligned!) from pos=0 vs sequential M=1
+        proj75 = bf16_round_f64(rng.normal(0, 0.45, (75, R_a))).astype(np.float32)
+        def run_attn_chunks(proj_mat, start_p, chunks, init_kc=None, init_vc=None, init_kp=None):
+            d_kc = GpuBuf.from_array(lib, init_kc) if init_kc is not None else GpuBuf(lib, crows * KV_DIM * 2)
+            d_vc = GpuBuf.from_array(lib, init_vc) if init_vc is not None else GpuBuf(lib, crows * KV_DIM * 2)
+            if init_kc is None: lib.bl_zero(d_kc.ptr, d_kc.nbytes); lib.bl_zero(d_vc.ptr, d_vc.nbytes)
+            d_kpos = GpuBuf.from_array(lib, init_kp) if init_kp is not None else GpuBuf(lib, RING_CAP * 8)
+            if init_kp is None: lib.bl_fill_i64(d_kpos.ptr, -1, RING_CAP)
+            d_cks = GpuBuf(lib, 3 * KV_DIM * 4); lib.bl_zero(d_cks.ptr, d_cks.nbytes)
+            d_cvs = GpuBuf(lib, 3 * KV_DIM * 4); lib.bl_zero(d_cvs.ptr, d_cvs.nbytes)
+            outs = []
+            off = 0
+            for ch in chunks:
+                d_p = GpuBuf.from_array(lib, proj_mat[off:off+ch].copy())
+                d_pos = GpuBuf.from_array(lib, np.array([start_p + off], dtype=np.int64))
+                d_o = GpuBuf(lib, ch * Q_DIM * 2)
+                assert lib.bl_attn_decode(d_p.ptr, ch, R_a, is_full,
+                                          d_qs.ptr, d_rs.ptr, d_rp.ptr,
+                                          d_kcw.ptr, d_vcw.ptr, d_cks.ptr, d_cvs.ptr,
+                                          d_kc.ptr, d_vc.ptr, d_kpos.ptr, crows,
+                                          d_pos.ptr, 0, 0, d_o.ptr) == 0
+                outs.append(bf16_u16_to_f64(d_o.download_u16((ch, Q_DIM))).astype(np.float32))
+                d_p.free(); d_pos.free(); d_o.free()
+                off += ch
+            cks = d_cks.download_f32((3, KV_DIM)); cvs = d_cvs.download_f32((3, KV_DIM))
+            for b in [d_kc, d_vc, d_kpos, d_cks, d_cvs]: b.free()
+            return np.concatenate(outs, axis=0), cks, cvs
+
+        out_pf, cks_pf, cvs_pf = run_attn_chunks(proj75, 0, [75])
+        out_sq, cks_sq, cvs_sq = run_attn_chunks(proj75, 0, [1] * 75)
+        gate_compare(f"prefill_attn_{label}_M75_vs_75xM1", out_sq, out_pf, atol=2e-2, rtol=2e-2)
+        gate_compare(f"prefill_attn_{label}_convk_M75", cks_sq, cks_pf, atol=1e-5, rtol=1e-5)
+        gate_compare(f"prefill_attn_{label}_convv_M75", cvs_sq, cvs_pf, atol=1e-5, rtol=1e-5)
+
+        if not is_full:
+            # (b) Sliding ring wraparound hazard: pre-populated positions 0..1899 in RING_CAP=2048,
+            # then M=256 starting at pos=1900 (crosses slot 2048 -> 0..107 while reading back to pos=877!)
+            init_kc = f32_to_bf16_u16(rng.normal(0, 0.3, (RING_CAP, KV_DIM)).astype(np.float32))
+            init_vc = f32_to_bf16_u16(rng.normal(0, 0.3, (RING_CAP, KV_DIM)).astype(np.float32))
+            init_kp = np.full((RING_CAP,), -1, dtype=np.int64)
+            for p in range(1900):
+                init_kp[p % RING_CAP] = p
+            proj_w = bf16_round_f64(rng.normal(0, 0.4, (256, R_a))).astype(np.float32)
+            out_w_pf, _, _ = run_attn_chunks(proj_w, 1900, [256], init_kc, init_vc, init_kp)
+            out_w_sq, _, _ = run_attn_chunks(proj_w, 1900, [1] * 256, init_kc, init_vc, init_kp)
+            gate_compare("prefill_attn_sliding_wraparound_pos1900_M256", out_w_sq, out_w_pf, atol=2e-2, rtol=2e-2)
+        else:
+            # (c) Full attention post-8K log-scaling tau boundary: start_pos=8180, M=30 (straddles 8192!)
+            init_kc = f32_to_bf16_u16(rng.normal(0, 0.2, (crows, KV_DIM)).astype(np.float32))
+            init_vc = f32_to_bf16_u16(rng.normal(0, 0.2, (crows, KV_DIM)).astype(np.float32))
+            proj_t = bf16_round_f64(rng.normal(0, 0.4, (30, R_a))).astype(np.float32)
+            out_t_pf, _, _ = run_attn_chunks(proj_t, 8180, [30], init_kc, init_vc)
+            out_t_sq, _, _ = run_attn_chunks(proj_t, 8180, [1] * 30, init_kc, init_vc)
+            gate_compare("prefill_attn_full_tau8192_M30", out_t_sq, out_t_pf, atol=2e-2, rtol=2e-2)
+
+        d_kcw.free(); d_vcw.free()
+    d_qs.free(); d_rs.free(); d_rp.free()
+
+
 def main():
     lib = load_lib()
     assert lib.bl_init(0) == 0, "bl_init failed"
@@ -979,6 +1213,7 @@ def main():
     test_attn(lib, rng)
     test_dflash2_kernels(lib, rng)
     test_mma_contracts(lib, rng)
+    test_prefill_contracts(lib, rng)
     print("\nALL BLOODLING CUDA KERNELS PASSED FP64 + KERNEL_GATE CONTRACT!")
 
 

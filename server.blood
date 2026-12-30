@@ -520,6 +520,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
     let st = create_kv_state(max_ctx)?
     let b1 = create_work_bufs(1, plan)?
     let b8 = create_work_bufs(8, plan)?
+    let b_pf = create_prefill_bufs(PREFILL_CHUNK, plan)?
     let dfs = create_dflash_state()?
 
     // Persistent GPU scratch for exact GPU speculative sampling (accepted: i32, bonus: i64)
@@ -529,14 +530,21 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
         fail LoadError { msg: "GPU OOM allocating sampler scratch" }
     }
 
-    // Warmup + capture all 3 CUDA Graphs once at startup!
+    // Warmup + capture ALL 5 CUDA Graphs once at startup (M1, M8_VERIFY, DFLASH2, PF512, PF1024)!
     let warm_prompt = render_chat_prompt(tok, [ChatMessage { role: "user", content: "Hi", reasoning_content: "", name: "" }], "0")
-    let _ = prefill_with_dflash_sampled(w, st, b1, b8, plan, df, dfs, warm_prompt, 0.0, 1.0, 1, d_acc, d_bon)?
+    let _ = prefill_with_dflash_sampled(w, st, b1, b_pf, plan, df, dfs, warm_prompt, 0.0, 1.0, 1, d_acc, d_bon)?
     let g1_ok = capture_decode_graph(w, st, mut b1, plan)
     let g8_ok = capture_spec_verify_graph(w, st, mut b8, plan)
     let gdf_ok = capture_dflash_graph(w, df, mut dfs, true, false)
+    let gpf_ok = capture_prefill_graphs(w, st, mut b_pf, b1, plan)
     let _ = BlCuda.sync()
-    std.sys.Stdio.write_out("[bloodling] CUDA Graphs captured: M1=$g1_ok M8_VERIFY=$g8_ok DFLASH2=$gdf_ok (max_ctx=$max_ctx)\n")?
+    let g_maj: i32 = 0
+    let g_min: i32 = 0
+    let free_b: u64 = 0
+    let total_b: u64 = 0
+    let _ = BlCuda.gpu_info(mut g_maj, mut g_min, mut free_b, mut total_b)
+    let free_mib = free_b / (1024 * 1024)
+    std.sys.Stdio.write_out("[bloodling] CUDA Graphs captured: M1=$g1_ok M8_VERIFY=$g8_ok DFLASH2=$gdf_ok PREFILL=$gpf_ok (max_ctx=$max_ctx, chunk=$PREFILL_CHUNK, vram_free=${free_mib} MiB)\n")?
 
     let addr = std.sys.SocketAddr.parse_ip(host, port) catch {
         _ => fail LoadError { msg: "invalid bind address $host:$port" }
@@ -633,7 +641,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                 reset_dflash_state(dfs)
                 let anchor_ok = true
                 let anchor = prefill_with_dflash_sampled(
-                    w, st, b1, b8, plan, df, dfs, prompt,
+                    w, st, b1, b_pf, plan, df, dfs, prompt,
                     creq.temperature, creq.top_p, base_seed, d_acc, d_bon
                 ) catch {
                     e => { anchor_ok = false; 0 }
@@ -861,6 +869,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
     let _ = BlCuda.free(d_bon)
     free_dflash_state(dfs)
     free_dflash_weights(df)
+    free_work_bufs(b_pf)
     free_work_bufs(b8)
     free_work_bufs(b1)
     free_kv_state(st)
