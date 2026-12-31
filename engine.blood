@@ -5,6 +5,10 @@ namespace bloodling
 
 pub struct KvState {
     pub max_ctx: i32
+    pub d_prompt: u64         // one upload per request
+    pub prefix: u64           // optional sliding windows + FIR checkpoints
+    pub df_k_tbl: u64
+    pub df_v_tbl: u64
     pub k_rings: Vec<u64>     // 40 sliding rings: [RING_CAP, KV_DIM] BF16
     pub v_rings: Vec<u64>
     pub ring_kpos: Vec<u64>   // 40 rings: [RING_CAP] i64 (-1 = empty)
@@ -14,7 +18,7 @@ pub struct KvState {
     pub conv_v: Vec<u64>
     pub conv_attn: Vec<u64>   // 48 visits: [14, H] FP32
     pub conv_mlp: Vec<u64>    // 48 visits: [14, H] FP32
-    // Speculative rollback device pointer tables & 8-slot sliding ring backups
+    // Device pointer tables for prefix snapshots and convolution rollback
     pub ring_k_tbl: u64       // [40] u64
     pub ring_v_tbl: u64       // [40] u64
     pub ring_kpos_tbl: u64    // [40] u64
@@ -22,9 +26,6 @@ pub struct KvState {
     pub conv_v_tbl: u64       // [48] u64
     pub conv_attn_tbl: u64    // [48] u64
     pub conv_mlp_tbl: u64     // [48] u64
-    pub bak_k: u64            // [40, 8, KV_DIM] BF16
-    pub bak_v: u64            // [40, 8, KV_DIM] BF16
-    pub bak_kpos: u64         // [40, 8] i64
     pub allocs: Vec<u64>
 }
 
@@ -32,10 +33,10 @@ pub struct WorkBufs {
     pub m: i32
     // Inputs / outputs
     pub d_tokens: u64         // [M] i64
-    pub d_pos: u64            // [1] i64
+    pub d_pos: u64            // [2] i64, chunk position and prompt length
     pub d_next_tokens: u64    // [M] i64
     pub d_logits: u64         // [M, UNPADDED_VOCAB] FP32
-    pub d_taps: u64           // [M, 4, H] BF16 (ready for Phase 2 DFlash2 / DSpark!)
+    pub d_taps: u64           // [M, 4, H] BF16 at the four DFlash2 tap visits
 
     // Residual block stack [M, H] FP32
     pub b0: u64
@@ -77,14 +78,16 @@ pub struct WorkBufs {
     pub blk_final: u64            // [B0, B1, B2_2, E_2]
 
     pub graph_exec: u64
+    pub graph_adaptive: u64
     pub graph_exec_half: u64
+    pub graph_tails: Vec<u64>
     pub allocs: Vec<u64>
 }
 
 priv fn alloc_zero(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { BlCuda } fails { LoadError } {
     let p = BlCuda.alloc(bytes)
     if p == 0 { fail LoadError { msg: "GPU OOM allocating $bytes bytes" } }
-    let _ = BlCuda.zero(p, bytes)
+    if BlCuda.zero(p, bytes) != 0 { fail LoadError { msg: "GPU initialization failed for $bytes bytes" } }
     allocs.push(p)
     p
 }
@@ -93,13 +96,16 @@ priv fn upload_u64_table(mut allocs: Vec<u64>, vals: Vec<u64>) -> u64 needs { Bl
     if vals.len() == 0 { return 0 }
     let p = BlCuda.alloc(vals.len() * 8)
     if p == 0 { fail LoadError { msg: "GPU OOM allocating ptr table" } }
-    let _ = BlCuda.upload_u64(p, vals, vals.len().to_i64())
+    if BlCuda.upload_u64(p, vals, vals.len().to_i64()) != 0 {
+        fail LoadError { msg: "failed to upload GPU pointer table" }
+    }
     allocs.push(p)
     p
 }
 
 pub fn create_kv_state(max_ctx: i32) -> KvState needs { BlCuda } fails { LoadError } {
     let allocs: Vec<u64> = []
+    let d_prompt = alloc_zero(mut allocs, max_ctx.to_u64() * 8)?
     let k_rings: Vec<u64> = []
     let v_rings: Vec<u64> = []
     let ring_kpos: Vec<u64> = []
@@ -140,14 +146,10 @@ pub fn create_kv_state(max_ctx: i32) -> KvState needs { BlCuda } fails { LoadErr
     let conv_v_tbl    = upload_u64_table(mut allocs, conv_v.clone())?
     let conv_attn_tbl = upload_u64_table(mut allocs, conv_attn.clone())?
     let conv_mlp_tbl  = upload_u64_table(mut allocs, conv_mlp.clone())?
-    let bak_kv_bytes  = NUM_SLIDING_VISITS.to_u64() * 8 * KV_DIM.to_u64() * 2
-    let bak_k         = alloc_zero(mut allocs, bak_kv_bytes)?
-    let bak_v         = alloc_zero(mut allocs, bak_kv_bytes)?
-    let bak_kpos      = alloc_zero(mut allocs, NUM_SLIDING_VISITS.to_u64() * 8 * 8)?
 
     let _ = BlCuda.sync()
     KvState {
-        max_ctx: max_ctx,
+        max_ctx: max_ctx, d_prompt: d_prompt, prefix: 0, df_k_tbl: 0, df_v_tbl: 0,
         k_rings: k_rings,
         v_rings: v_rings,
         ring_kpos: ring_kpos,
@@ -164,10 +166,62 @@ pub fn create_kv_state(max_ctx: i32) -> KvState needs { BlCuda } fails { LoadErr
         conv_v_tbl: conv_v_tbl,
         conv_attn_tbl: conv_attn_tbl,
         conv_mlp_tbl: conv_mlp_tbl,
-        bak_k: bak_k,
-        bak_v: bak_v,
-        bak_kpos: bak_kpos,
         allocs: allocs,
+    }
+}
+
+pub fn enable_prefix_cache(mut st: KvState, dfs: DFlashState) needs { BlCuda } fails { LoadError } {
+    let bytes = BlCuda.prefix_bytes()
+    let prefix = BlCuda.alloc(bytes)
+    if prefix == 0 { fail LoadError { msg: "prefix cache needs $bytes GPU bytes, try serve with no-cache" } }
+    st.allocs.push(prefix)
+    st.prefix = prefix
+    st.df_k_tbl = upload_u64_table(mut st.allocs, dfs.k_rings.clone())?
+    st.df_v_tbl = upload_u64_table(mut st.allocs, dfs.v_rings.clone())?
+}
+
+// An exact hit keeps the prefill head in b1. A partial hit must restart
+// on a 64-row attention tile. Recompute the last tile if we need its
+// logits or if a split would turn a prefill tail into a decode GEMV.
+pub fn cached_prefix(prev: Vec<i64>, prompt: Vec<i64>, oldest: i64, pinned: i64) -> i64 {
+    let shared: u64 = 0
+    while shared < prev.len() && shared < prompt.len() && prev[shared] == prompt[shared] {
+        shared += 1
+    }
+    let n = prompt.len().to_i64()
+    if shared == prompt.len() && shared == prev.len() { return n }
+    let p = (shared.to_i64() / 64) * 64
+    if p > 0 && (p == n || (n - p <= 8 && p % PREFILL_HALF.to_i64() != 0)) { p -= 64 }
+    if p >= oldest { p } else if pinned <= p { pinned } else { 0 }
+}
+
+pub fn oldest_checkpoint(oldest: i64, resumed: i64, n: i64) -> i64 {
+    // A shorter prompt cannot recover rows already evicted by its parent.
+    let floor: i64 = if resumed > 0 { oldest } else { 0 }
+    if n - PREFILL_HALF.to_i64() > floor { n - PREFILL_HALF.to_i64() } else { floor }
+}
+
+priv fn copy_prefix_range(st: KvState, first: i64, last: i64, end: i64, restore: i32,
+                          pinned: i32, rewind: i64) -> i32 needs { BlCuda } {
+    let t0 = end - WINDOW.to_i64() - rewind
+    let d0 = end - DF_RING.to_i64() - rewind
+    let t = if first > t0 { first } else { t0 }
+    let d = if first > d0 { first } else { d0 }
+    if t < last && BlCuda.prefix_kv(st.prefix, st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
+                                     t, (last - t).to_i32(), restore, pinned) != 0 { return -1 }
+    if d < last && BlCuda.prefix_kv(st.prefix, st.df_k_tbl, st.df_v_tbl, 0,
+                                     d, (last - d).to_i32(), restore, pinned) != 0 { return -2 }
+    0
+}
+
+// Copy a live message boundary to its own checkpoint, or re-seed
+// the rolling tail after restoring an older message checkpoint.
+priv fn save_boundary(st: KvState, pos: i64, pinned: i32) needs { BlCuda } fails { LoadError } {
+    let kind: i32 = if pinned != 0 { 2 } else { 0 }
+    if copy_prefix_range(st, 0, pos, pos, 0, pinned, 0) != 0 ||
+       BlCuda.prefix_fir(st.prefix, st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl,
+                         st.conv_mlp_tbl, pos, kind, 1) != 0 {
+        fail LoadError { msg: "failed to save prefix at $pos" }
     }
 }
 
@@ -213,9 +267,12 @@ priv fn create_work_bufs_opt(m: i32, plan: Vec<Visit>, alloc_logits: bool) -> Wo
     let mh_f32 = mu * hu * 4
     let mh_bf16 = mu * hu * 2
 
-    let d_tokens = alloc_zero(mut allocs, mu * 8)?
-    let d_pos = alloc_zero(mut allocs, 8)?
-    let d_next_tokens: u64 = if alloc_logits { alloc_zero(mut allocs, mu * 8)? } else { 0 }
+    // Pack input and target IDs together so one stream read returns a complete round.
+    // One extra ID-sized slot records the chosen verification width.
+    let io_bytes = if alloc_logits { mu * 16 + 8 } else { mu * 8 }
+    let d_tokens = alloc_zero(mut allocs, io_bytes)?
+    let d_pos = alloc_zero(mut allocs, 16)?
+    let d_next_tokens: u64 = if alloc_logits { d_tokens + mu * 8 } else { 0 }
     let d_logits: u64 = if alloc_logits { alloc_zero(mut allocs, mu * UNPADDED_VOCAB.to_u64() * 4)? } else { 0 }
     let d_taps = alloc_zero(mut allocs, mu * NUM_TAPS.to_u64() * hu * 2)?
 
@@ -311,7 +368,9 @@ priv fn create_work_bufs_opt(m: i32, plan: Vec<Visit>, alloc_logits: bool) -> Wo
         blk_msg_p2: blk_msg_p2,
         blk_final: blk_final,
         graph_exec: 0,
+        graph_adaptive: 0,
         graph_exec_half: 0,
+        graph_tails: [],
         allocs: allocs,
     }
 }
@@ -320,7 +379,7 @@ pub fn create_work_bufs(m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } f
     create_work_bufs_opt(m, plan, true)?
 }
 
-// Prefill workspace up to max_m=512 WITHOUT the 410 MB [512, 200058] logits matrix (~146 MiB total!).
+// Prefill workspace without a full prompt-by-vocabulary logits matrix.
 // Final last-token LM head runs with M=1 directly into b1.d_logits / b1.d_next_tokens.
 pub fn create_prefill_bufs(max_m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlCuda } fails { LoadError } {
     create_work_bufs_opt(max_m, plan, false)?
@@ -328,13 +387,20 @@ pub fn create_prefill_bufs(max_m: i32, plan: Vec<Visit>) -> WorkBufs needs { BlC
 
 pub fn free_work_bufs(b: WorkBufs) needs { BlCuda } {
     if b.graph_exec != 0 { let _ = BlCuda.graph_destroy(b.graph_exec) }
+    if b.graph_adaptive != 0 { let _ = BlCuda.graph_destroy(b.graph_adaptive) }
     if b.graph_exec_half != 0 { let _ = BlCuda.graph_destroy(b.graph_exec_half) }
+    for g in b.graph_tails { if g != 0 { let _ = BlCuda.graph_destroy(g) } }
     for p in b.allocs { let _ = BlCuda.free(p) }
 }
 
 // Blood executes the entire 48-visit Inkling 2 Mini forward pass (either eagerly or inside CUDA graph capture!)
 pub fn launch_forward_48(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>) -> i32 needs { BlCuda } {
-    let m = b.m
+    launch_forward_rows(w, st, b, plan, b.m)
+}
+
+priv fn launch_forward_rows(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
+                            m: i32) -> i32 needs { BlCuda } {
+    if m <= 0 || m > b.m { return -1 }
     let slab_f32_bytes = m.to_u64() * H.to_u64() * 4
 
     // 0. Embed + RMSNorm -> B0
@@ -439,10 +505,10 @@ pub fn launch_forward_48(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Vi
         // Router + Routed MoE (NVFP4 layers 0..19, MXFP8 layers 20..23)
         let rcr = BlCuda.router(b.xm, m, layer.router_w, layer.router_bias, b.idx, b.wts)
         if rcr != 0 { return rcr }
-        let rcu = BlCuda.moe_up(b.xm, m, b.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b.act)
-        if rcu != 0 { return rcu }
-        let rcd = BlCuda.moe_down(b.act, m, b.idx, b.wts, layer.w2, layer.w2_scale, layer.w2_factor,
-                                  layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b.y2)
+        let rcd = BlCuda.moe(b.xm, m, b.idx, b.wts,
+                            layer.w13, layer.w13_scale, layer.w13_factor,
+                            layer.w2, layer.w2_scale, layer.w2_factor, layer.expert_fmt,
+                            layer.mlp_conv, st.conv_mlp[vi], b.act, b.y2)
         if rcd != 0 { return rcd }
     }
 
@@ -459,7 +525,7 @@ pub fn launch_forward_48(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Vi
     BlCuda.argmax(b.d_logits, m, UNPADDED_VOCAB, b.d_next_tokens)
 }
 
-// High-throughput chunked prefill forward pass for arbitrary 1 <= m_chunk <= b_pf.m (up to 512).
+// High-throughput chunked prefill forward pass for arbitrary 1 <= m_chunk <= b_pf.m (up to 1024).
 // Skips LM head entirely on intermediate chunks; on the final chunk computes LM head + argmax ONLY
 // for the last token (M=1) into b1.d_logits / b1.d_next_tokens!
 pub fn launch_forward_48_prefill(w: ModelWeights, st: KvState, b_pf: WorkBufs, b1: WorkBufs,
@@ -560,11 +626,15 @@ pub fn launch_forward_48_prefill(w: ModelWeights, st: KvState, b_pf: WorkBufs, b
 
         let rcr = BlCuda.router(b_pf.xm, m, layer.router_w, layer.router_bias, b_pf.idx, b_pf.wts)
         if rcr != 0 { return rcr }
-        let rcu = BlCuda.moe_up(b_pf.xm, m, b_pf.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b_pf.act)
-        if rcu != 0 { return rcu }
-        let rcd = BlCuda.moe_down(b_pf.act, m, b_pf.idx, b_pf.wts, layer.w2, layer.w2_scale, layer.w2_factor,
-                                  layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b_pf.y2)
+        let rcd = BlCuda.moe(b_pf.xm, m, b_pf.idx, b_pf.wts,
+                            layer.w13, layer.w13_scale, layer.w13_factor,
+                            layer.w2, layer.w2_scale, layer.w2_factor, layer.expert_fmt,
+                            layer.mlp_conv, st.conv_mlp[vi], b_pf.act, b_pf.y2)
         if rcd != 0 { return rcd }
+        if st.prefix != 0 && m >= 64 {
+            let rch = BlCuda.prefix_visit(st.prefix, vi.to_i32(), b_pf.d_pos, m, b_pf.proj_full, r_proj)
+            if rch != 0 { return rch }
+        }
     }
 
     let tap4_ptr = b_pf.d_taps + 3 * H.to_u64() * 2
@@ -582,46 +652,73 @@ pub fn launch_forward_48_prefill(w: ModelWeights, st: KvState, b_pf: WorkBufs, b
     0
 }
 
-// Capture CUDA Graphs for BOTH full PREFILL_CHUNK (1024) and PREFILL_HALF (512) prefill chunks
-// sharing the exact same b_pf buffers (zero extra VRAM -> eliminates ~960 eager WSL2 launches/chunk!).
+// Reuse one prefill workspace for every graph. The CLI can still run
+// any size eagerly if a shape is unavailable.
+priv fn capture_prefill_shape(w: ModelWeights, st: KvState, b_pf: WorkBufs, b1: WorkBufs,
+                               plan: Vec<Visit>, m: i32) -> u64 needs { BlCuda } {
+    if m > b_pf.m || m > st.max_ctx || BlCuda.prefill_graph_begin(b_pf.d_pos) != 0 { return 0 }
+    let rc = launch_forward_48_prefill(w, st, b_pf, b1, plan, m, false)
+    let g = BlCuda.graph_end()
+    if rc != 0 {
+        if g != 0 { let _ = BlCuda.graph_destroy(g) }
+        return 0
+    }
+    g
+}
+
+priv fn tail_shapes() -> Vec<i32> {
+    [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448]
+}
+
 pub fn capture_prefill_graphs(w: ModelWeights, st: KvState, mut b_pf: WorkBufs, b1: WorkBufs,
                               plan: Vec<Visit>) -> bool needs { BlCuda } {
-    if b_pf.graph_exec != 0 {
-        let _ = BlCuda.graph_destroy(b_pf.graph_exec)
-        b_pf.graph_exec = 0
-    }
-    if b_pf.graph_exec_half != 0 {
-        let _ = BlCuda.graph_destroy(b_pf.graph_exec_half)
-        b_pf.graph_exec_half = 0
-    }
-    // Ensure lazy scratch is allocated before capture via a 1-token eager warmup
-    let _ = BlCuda.upload_i64(b_pf.d_pos, [0], 1)
-    let _ = launch_forward_48_prefill(w, st, b_pf, b1, plan, 1, false)
-    let _ = BlCuda.sync()
-
-    if b_pf.m >= PREFILL_CHUNK {
-        if BlCuda.graph_begin() == 0 {
-            let rc = launch_forward_48_prefill(w, st, b_pf, b1, plan, PREFILL_CHUNK, false)
-            let g = BlCuda.graph_end()
-            if rc == 0 && g != 0 {
-                b_pf.graph_exec = g
-            } else if g != 0 {
-                let _ = BlCuda.graph_destroy(g)
-            }
-        }
-    }
-    if b_pf.m >= PREFILL_HALF {
-        if BlCuda.graph_begin() == 0 {
-            let rc = launch_forward_48_prefill(w, st, b_pf, b1, plan, PREFILL_HALF, false)
-            let g = BlCuda.graph_end()
-            if rc == 0 && g != 0 {
-                b_pf.graph_exec_half = g
-            } else if g != 0 {
-                let _ = BlCuda.graph_destroy(g)
-            }
-        }
+    if b_pf.graph_exec != 0 { let _ = BlCuda.graph_destroy(b_pf.graph_exec) }
+    if b_pf.graph_exec_half != 0 { let _ = BlCuda.graph_destroy(b_pf.graph_exec_half) }
+    for g in b_pf.graph_tails { if g != 0 { let _ = BlCuda.graph_destroy(g) } }
+    b_pf.graph_exec = 0
+    b_pf.graph_exec_half = 0
+    b_pf.graph_tails = []
+    // Initialize the device cursor and allocate lazy scratch before capture.
+    if BlCuda.seed_step(b_pf.d_tokens, b_pf.d_pos, 1, 0) != 0 ||
+       launch_forward_48_prefill(w, st, b_pf, b1, plan, 1, false) != 0 ||
+       BlCuda.sync() != 0 { return false }
+    b_pf.graph_exec = capture_prefill_shape(w, st, b_pf, b1, plan, PREFILL_CHUNK)
+    b_pf.graph_exec_half = capture_prefill_shape(w, st, b_pf, b1, plan, PREFILL_HALF)
+    for m in tail_shapes() {
+        let g = capture_prefill_shape(w, st, b_pf, b1, plan, m)
+        b_pf.graph_tails.push(g)
     }
     b_pf.graph_exec != 0 || b_pf.graph_exec_half != 0
+}
+
+priv fn prefill_chunk(w: ModelWeights, st: KvState, b_pf: WorkBufs, b1: WorkBufs,
+                      plan: Vec<Visit>, pos: i64, n: i64, m: i32) -> i32 needs { BlCuda } {
+    let g: u64 = 0
+    let padded = m
+    if m == PREFILL_CHUNK {
+        g = b_pf.graph_exec
+    } else if m == PREFILL_HALF {
+        g = b_pf.graph_exec_half
+    } else if m > 8 && m < PREFILL_HALF {
+        // A causal attention row cannot read padding. Only the last
+        // chunk may be rounded up, and the FIR kernels read the true
+        // prompt end. Keep the M<=8 decode path and KV bounds intact.
+        let shapes = tail_shapes()
+        for i in 0..b_pf.graph_tails.len() {
+            let width = shapes[i]
+            if width >= m {
+                if b_pf.graph_tails[i] != 0 && (width == m || (pos + m.to_i64() == n &&
+                   pos + width.to_i64() <= st.max_ctx.to_i64())) {
+                    g = b_pf.graph_tails[i]
+                    padded = width
+                }
+                break
+            }
+        }
+    }
+    if BlCuda.prefill_input(st.d_prompt, b_pf.d_tokens, b_pf.d_pos, pos, n, padded) != 0 { return -1 }
+    if g != 0 { return BlCuda.graph_launch(g) }
+    launch_forward_48_prefill(w, st, b_pf, b1, plan, m, false)
 }
 
 // Run LM head + argmax ONLY on the last token of the final prefill chunk -> b1.d_logits / b1.d_next_tokens.
@@ -637,7 +734,8 @@ priv fn prefill_last_head(w: ModelWeights, b_pf: WorkBufs, b1: WorkBufs, last_m:
 pub fn prefill_prompt_chunked(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs,
                               plan: Vec<Visit>, prompt: Vec<i64>) -> i64 needs { BlCuda } fails { LoadError } {
     let n = prompt.len().to_i64()
-    if n <= 0 { fail LoadError { msg: "prefill_prompt_chunked: empty prompt" } }
+    if n <= 0 || n > st.max_ctx.to_i64() { fail LoadError { msg: "invalid prompt length $n" } }
+    if BlCuda.upload_i64(st.d_prompt, prompt, n) != 0 { fail LoadError { msg: "prefill: failed to upload input" } }
     let pos: i64 = 0
     let last_m: i32 = 1
     while pos < n {
@@ -651,18 +749,7 @@ pub fn prefill_prompt_chunked(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: 
         } else {
             rem.to_i32()
         }
-        let chunk: Vec<i64> = []
-        for k in 0..m_chunk.to_u64() { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
-        let pos_arr: Vec<i64> = [pos]
-        let _ = BlCuda.upload_i64(b_pf.d_tokens, chunk, m_chunk.to_i64())
-        let _ = BlCuda.upload_i64(b_pf.d_pos, pos_arr, 1)
-        let rc: i32 = if m_chunk == PREFILL_CHUNK && b_pf.graph_exec != 0 {
-            BlCuda.graph_launch(b_pf.graph_exec)
-        } else if m_chunk == PREFILL_HALF && b_pf.graph_exec_half != 0 {
-            BlCuda.graph_launch(b_pf.graph_exec_half)
-        } else {
-            launch_forward_48_prefill(w, st, b_pf, b1, plan, m_chunk, false)
-        }
+        let rc = prefill_chunk(w, st, b_pf, b1, plan, pos, n, m_chunk)
         if rc != 0 { fail LoadError { msg: "prefill_prompt_chunked failed at pos=$pos m=$m_chunk (rc=$rc)" } }
         last_m = m_chunk
         pos += m_chunk.to_i64()
@@ -704,116 +791,213 @@ pub fn capture_spec_verify_graph(w: ModelWeights, st: KvState, mut b8: WorkBufs,
 
 pub fn spec_verify_block8(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
                           blk: Vec<i64>, pos: i64, use_graph: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
-    if BlCuda.spec_save_rings(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
-                              st.bak_k, st.bak_v, st.bak_kpos, pos) != 0 {
-        fail LoadError { msg: "spec_save_rings failed" }
-    }
     if use_graph && b8.graph_exec != 0 {
         return step_tokens(w, st, b8, plan, blk, pos, true)?
     }
     let _ = BlCuda.set_spec_record(1)
-    let out = step_tokens(w, st, b8, plan, blk, pos, false)?
+    let out = step_tokens(w, st, b8, plan, blk, pos, false) catch {
+        e => {
+            let _ = BlCuda.set_spec_record(0)
+            fail e
+        }
+    }
     let _ = BlCuda.set_spec_record(0)
     out
 }
 
-// Run M=8 speculative verification AND exact GPU target-distribution sampling (greedy if temp<=0,
-// else Leviathan/Chen rejection sampling with exact top-p nucleus via Gumbel-Max).
-// Writes accepted count (0..7) and bonus/correction token without downloading logits!
-pub fn spec_verify_block8_sampled(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
-                                  blk: Vec<i64>, drafts_dev: u64, pos: i64, use_graph: bool,
-                                  temperature: f32, top_p: f32, rng_seed: u64,
-                                  d_acc_i32: u64, d_bonus_i64: u64,
-                                  mut out_accepted: i32, mut out_bonus: i64) needs { BlCuda } fails { LoadError } {
-    if BlCuda.spec_save_rings(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
-                              st.bak_k, st.bak_v, st.bak_kpos, pos) != 0 {
-        fail LoadError { msg: "spec_save_rings failed" }
+// Server path. Capture the entire proposal and verification together. Binding
+// the drafter to the target's input buffer eliminates both the draft readback
+// and the input re-upload. The CLI keeps separate graphs for profiling.
+pub fn capture_round_graph(w: ModelWeights, st: KvState, mut b8: WorkBufs, plan: Vec<Visit>,
+                           df: DFlashWeights, mut dfs: DFlashState) -> bool needs { BlCuda } {
+    dfs.d_anchor = b8.d_tokens
+    dfs.d_frontier = b8.d_pos
+    dfs.d_drafts = b8.d_tokens + 8
+    if BlCuda.seed_step(dfs.d_anchor, dfs.d_frontier, 1, 1) != 0 { return false }
+    if launch_dflash_draft(w, df, dfs, true, false) != 0 || BlCuda.sync() != 0 { return false }
+    if BlCuda.graph_begin() != 0 { return false }
+    let rc = launch_round(w, st, b8, plan, df, dfs)
+    let g = BlCuda.graph_end()
+    if rc != 0 || g == 0 {
+        if g != 0 { let _ = BlCuda.graph_destroy(g) }
+        return false
     }
-    let pos_arr: Vec<i64> = [pos]
-    let _ = BlCuda.upload_i64(b8.d_tokens, blk, 8)
-    let _ = BlCuda.upload_i64(b8.d_pos, pos_arr, 1)
-    let rc: i32 = if use_graph && b8.graph_exec != 0 {
-        BlCuda.graph_launch(b8.graph_exec)
-    } else {
-        let _ = BlCuda.set_spec_record(1)
-        let r = launch_forward_48(w, st, b8, plan)
-        let _ = BlCuda.set_spec_record(0)
-        r
-    }
-    if rc != 0 { fail LoadError { msg: "spec_verify_block8_sampled forward failed (rc=$rc)" } }
-    if BlCuda.spec_sample_block(b8.d_logits, 8, UNPADDED_VOCAB, drafts_dev,
-                                temperature, top_p, rng_seed, d_acc_i32, d_bonus_i64) != 0 {
-        fail LoadError { msg: "bl_spec_sample_block failed" }
-    }
-    let acc_vec: Vec<i32> = [0]
-    let bon_vec: Vec<i64> = [0]
-    if BlCuda.download_i32(mut acc_vec, d_acc_i32, 1) != 0 {
-        fail LoadError { msg: "download accepted failed" }
-    }
-    if BlCuda.download_i64(mut bon_vec, d_bonus_i64, 1) != 0 {
-        fail LoadError { msg: "download bonus failed" }
-    }
-    out_accepted = acc_vec[0]
-    out_bonus = bon_vec[0]
+    b8.graph_exec = g
+    // Keep the full-width graph for fallback and seeded sampled replay.
+    b8.graph_adaptive = capture_adaptive_graph(w, st, b8, plan, df, dfs)
+    true
 }
 
-// Chunked prefill (1024/512 CUDA Graphs + eager tail) + DFlash2 context ring commit
-// (only committing the final <= DF_RING=2048 prompt positions that fit in DFlash2's SWA rings!).
-// Returns the first next token (sampled if temperature > 0, greedy if temperature <= 0).
+priv fn capture_adaptive_graph(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
+                              df: DFlashWeights, dfs: DFlashState) -> u64 needs { BlCuda } {
+    let cap = BlCuda.adaptive_begin(b8.d_next_tokens + 8 * 8)
+    if cap == 0 { return 0 }
+    let ok = launch_dflash_draft(w, df, dfs, true, false) == 0
+    let _ = BlCuda.set_spec_record(1)
+    for k in 0..8 {
+        let width = k.to_i32() + 1
+        if !ok || BlCuda.adaptive_branch(cap, width) != 0 ||
+           launch_forward_rows(w, st, b8, plan, width) != 0 {
+            ok = false
+            break
+        }
+    }
+    let _ = BlCuda.set_spec_record(0)
+    BlCuda.adaptive_end(cap, if ok { 1 } else { 0 })
+}
+
+priv fn launch_round(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
+                     df: DFlashWeights, dfs: DFlashState) -> i32 needs { BlCuda } {
+    let rd = launch_dflash_draft(w, df, dfs, true, false)
+    if rd != 0 { return rd }
+    let _ = BlCuda.set_spec_record(1)
+    let rc = launch_forward_48(w, st, b8, plan)
+    let _ = BlCuda.set_spec_record(0)
+    rc
+}
+
+pub struct RoundResult {
+    pub drafts: Vec<i64>
+    pub accepted: i32
+    pub bonus: i64
+}
+
+pub fn run_round(w: ModelWeights, st: KvState, b8: WorkBufs, plan: Vec<Visit>,
+                 df: DFlashWeights, dfs: DFlashState, anchor: i64, pos: i64,
+                 temperature: f32, top_p: f32, seed: u64) -> RoundResult needs { BlCuda } fails { LoadError } {
+    if BlCuda.seed_step(b8.d_tokens, b8.d_pos, anchor, pos) != 0 {
+        fail LoadError { msg: "round: failed to submit anchor and position" }
+    }
+    let sampled = temperature > 0.000001
+    let adaptive = b8.graph_adaptive != 0
+    let graph = if adaptive { b8.graph_adaptive } else { b8.graph_exec }
+    let rc = if graph != 0 {
+        BlCuda.graph_launch(graph)
+    } else {
+        launch_round(w, st, b8, plan, df, dfs)
+    }
+    if rc != 0 { fail LoadError { msg: "draft or verification failed at $pos (rc=$rc)" } }
+
+    // Seven proposals followed by count + bonus or eight targets + width.
+    let count: i64 = if sampled { 9 } else if adaptive { 16 } else { 15 }
+    let ids: Vec<i64> = Vec.filled(count.to_u64(), 0)
+    let accepted: i32 = 0
+    let bonus: i64 = 0
+    if sampled {
+        let verified: u64 = if adaptive { b8.d_next_tokens + 8 * 8 } else { 0 }
+        // The random stream is tied to absolute slots within a block
+        // of eight. A rejected token finalizes the round. If all rows
+        // ran out first, replay the same block from the saved FIR state.
+        loop {
+            if BlCuda.sample_round(b8.d_logits, 8, UNPADDED_VOCAB, dfs.d_drafts, temperature, top_p,
+                                   seed, b8.d_next_tokens, b8.d_next_tokens + 8, verified) != 0 ||
+               BlCuda.download_i64(mut ids, dfs.d_drafts, count) != 0 {
+                fail LoadError { msg: "round: sampling or transfer failed" }
+            }
+            accepted = (ids[7] & 0xffffffff).to_i32()
+            bonus = ids[8]
+            if bonus != -2 { break }
+            if verified == 0 { fail LoadError { msg: "round: missing full-width sample" } }
+            spec_rollback_to(st, 0)?
+            if BlCuda.graph_launch(b8.graph_exec) != 0 { fail LoadError { msg: "round: full replay failed" } }
+            verified = 0
+        }
+    } else {
+        if BlCuda.download_i64(mut ids, dfs.d_drafts, count) != 0 {
+            fail LoadError { msg: "round: result transfer failed" }
+        }
+        let width = if adaptive { ids[15].to_i32() } else { 8 }
+        if width <= 0 || width > 8 { fail LoadError { msg: "round: invalid verification width $width" } }
+        while accepted < width - 1 && ids[accepted.to_u64()] == ids[7 + accepted.to_u64()] {
+            accepted += 1
+        }
+        bonus = ids[7 + accepted.to_u64()]
+    }
+    RoundResult { drafts: ids, accepted: accepted, bonus: bonus }
+}
+
 pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs,
                                    plan: Vec<Visit>, df: DFlashWeights, dfs: DFlashState,
                                    prompt: Vec<i64>, temperature: f32, top_p: f32, rng_seed: u64,
                                    d_acc_i32: u64, d_bonus_i64: u64) -> i64 needs { BlCuda } fails { LoadError } {
+    prefill_from_prefix(w, st, b1, b_pf, plan, df, dfs, prompt, 0, false, 0, temperature,
+                        top_p, rng_seed, d_acc_i32, d_bonus_i64)?
+}
+
+// Resume only from a verified token prefix. Windowed attention reads
+// exactly the rows restored or written here. Full attention sees the
+// unchanged rows below start. The server never runs decode into b1.
+pub fn prefill_from_prefix(w: ModelWeights, st: KvState, b1: WorkBufs, b_pf: WorkBufs,
+                                   plan: Vec<Visit>, df: DFlashWeights, dfs: DFlashState,
+                                   prompt: Vec<i64>, start: i64, from_pin: bool, save_at: i64,
+                                   temperature: f32, top_p: f32, rng_seed: u64,
+                                   d_acc_i32: u64, d_bonus_i64: u64) -> i64 needs { BlCuda } fails { LoadError } {
     let n = prompt.len().to_i64()
-    if n <= 0 { fail LoadError { msg: "prefill_with_dflash_sampled: empty prompt" } }
-    let df_start: i64 = if n > DF_RING.to_i64() { n - DF_RING.to_i64() } else { 0 }
-    let pos: i64 = 0
+    if n <= 0 || n > st.max_ctx.to_i64() || start < 0 || start > n {
+        fail LoadError { msg: "invalid prefill interval $start..$n" }
+    }
+    let pinned: i32 = if from_pin { 1 } else { 0 }
+    let kind: i32 = if start == n { 1 } else if from_pin { 2 } else { 0 }
+    if BlCuda.prefix_fir(st.prefix, st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl, st.conv_mlp_tbl,
+                         start, kind, 0) != 0 {
+        fail LoadError { msg: "prefill: failed to initialize convolution history" }
+    }
+    if start > 0 && copy_prefix_range(st, 0, start, start, 1, pinned, 0) != 0 {
+        fail LoadError { msg: "prefill: failed to restore KV windows" }
+    }
+    if from_pin { save_boundary(st, start, 0)? }
+    if start > 0 && start == save_at { save_boundary(st, start, 1)? }
+    if start < n && BlCuda.upload_i64(st.d_prompt, prompt, n) != 0 {
+        fail LoadError { msg: "prefill: failed to upload input" }
+    }
+    let rewind: i64 = if st.prefix != 0 { PREFILL_HALF.to_i64() } else { 0 }
+    let df_start = n - DF_RING.to_i64() - rewind
+    let pos = start
     let last_m: i32 = 1
     while pos < n {
-        let rem = n - pos
-        let m_chunk: i32 = if rem >= PREFILL_CHUNK.to_i64() && b_pf.m >= PREFILL_CHUNK {
-            PREFILL_CHUNK
-        } else if rem >= PREFILL_HALF.to_i64() && b_pf.m >= PREFILL_HALF && b_pf.graph_exec_half != 0 {
-            PREFILL_HALF
-        } else if rem > b_pf.m.to_i64() {
-            b_pf.m
-        } else {
-            rem.to_i32()
-        }
-        let chunk: Vec<i64> = []
-        for k in 0..m_chunk.to_u64() { chunk.push(prompt[(pos + k.to_i64()).to_u64()]) }
-        let pos_arr: Vec<i64> = [pos]
-        let _ = BlCuda.upload_i64(b_pf.d_tokens, chunk, m_chunk.to_i64())
-        let _ = BlCuda.upload_i64(b_pf.d_pos, pos_arr, 1)
-        let rc: i32 = if m_chunk == PREFILL_CHUNK && b_pf.graph_exec != 0 {
-            BlCuda.graph_launch(b_pf.graph_exec)
-        } else if m_chunk == PREFILL_HALF && b_pf.graph_exec_half != 0 {
-            BlCuda.graph_launch(b_pf.graph_exec_half)
-        } else {
-            launch_forward_48_prefill(w, st, b_pf, b1, plan, m_chunk, false)
-        }
+        // Finish the original 1024/512 chunk first, preserving the
+        // reference engine's separate M<=8 tail when one is present.
+        let full = PREFILL_CHUNK.to_i64()
+        let half = PREFILL_HALF.to_i64()
+        let next_full = pos + full - pos % full
+        let next_half = pos + half - pos % half
+        let stop = if next_full <= n && b_pf.m >= PREFILL_CHUNK {
+            next_full
+        } else if next_half <= n && b_pf.m >= PREFILL_HALF && (b_pf.graph_exec_half != 0 || st.prefix != 0) {
+            next_half
+        } else if n - pos > b_pf.m.to_i64() {
+            pos + b_pf.m.to_i64()
+        } else { n }
+        if save_at > pos && save_at < stop { stop = save_at }
+        let m_chunk = (stop - pos).to_i32()
+        let rc = prefill_chunk(w, st, b_pf, b1, plan, pos, n, m_chunk)
         if rc != 0 { fail LoadError { msg: "prefill_with_dflash_sampled forward failed at pos=$pos m=$m_chunk (rc=$rc)" } }
 
         let c_end = pos + m_chunk.to_i64()
-        if c_end > df_start {
-            let c_beg = if pos > df_start { pos } else { df_start }
-            let cur = c_beg
-            while cur < c_end {
-                let rem_df = c_end - cur
-                let take: i32 = if rem_df > 8 { 8 } else { rem_df.to_i32() }
-                let local_off = (cur - pos).to_u64()
-                let tap_off = b_pf.d_taps + local_off * (NUM_TAPS * H).to_u64() * 2
-                if commit_dflash_context(df, dfs, tap_off, cur, take) != 0 {
-                    fail LoadError { msg: "commit_dflash_context chunked failed at pos=$cur take=$take" }
-                }
-                cur += take.to_i64()
+        let first = if pos < save_at { save_at - DF_RING.to_i64() } else { df_start }
+        if c_end > first {
+            let c_beg = if pos > first { pos } else { first }
+            let tap_off = b_pf.d_taps + (c_beg - pos).to_u64() * (NUM_TAPS * H).to_u64() * 2
+            let take = (c_end - c_beg).to_i32()
+            if commit_dflash_context(df, dfs, tap_off, c_beg, take) != 0 {
+                fail LoadError { msg: "commit_dflash_context failed at pos=$c_beg take=$take" }
             }
+        }
+        if c_end == save_at { save_boundary(st, c_end, 1)? }
+        if st.prefix != 0 && copy_prefix_range(st, pos, c_end, n, 0, 0, rewind) != 0 {
+            fail LoadError { msg: "prefill: failed to checkpoint KV windows" }
         }
         last_m = m_chunk
         pos = c_end
     }
-    if prefill_last_head(w, b_pf, b1, last_m) != 0 {
-        fail LoadError { msg: "prefill_with_dflash_sampled: final LM head failed" }
+    if start < n {
+        if prefill_last_head(w, b_pf, b1, last_m) != 0 {
+            fail LoadError { msg: "prefill: final LM head failed" }
+        }
+        if st.prefix != 0 && BlCuda.prefix_fir(st.prefix, st.conv_k_tbl, st.conv_v_tbl,
+                                               st.conv_attn_tbl, st.conv_mlp_tbl, n, 1, 1) != 0 {
+            fail LoadError { msg: "prefill: failed to save convolution history" }
+        }
     }
 
     if temperature > 0.000001 {
@@ -834,22 +1018,25 @@ pub fn prefill_with_dflash_sampled(w: ModelWeights, st: KvState, b1: WorkBufs, b
     out[0]
 }
 
-pub fn spec_rollback_to(st: KvState, pos: i64, n_commit: i32) needs { BlCuda } fails { LoadError } {
-    if n_commit < 8 {
-        if BlCuda.spec_rollback(st.ring_k_tbl, st.ring_v_tbl, st.ring_kpos_tbl,
-                                st.bak_k, st.bak_v, st.bak_kpos,
-                                st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl, st.conv_mlp_tbl,
-                                pos, n_commit) != 0 {
-            fail LoadError { msg: "spec_rollback failed" }
-        }
+pub fn spec_rollback_to(st: KvState, n_commit: i32) needs { BlCuda } fails { LoadError } {
+    if BlCuda.rollback_convs(st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl, st.conv_mlp_tbl, n_commit) != 0 {
+        fail LoadError { msg: "failed to restore convolution history" }
     }
 }
 
 pub fn step_tokens(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
                    tokens: Vec<i64>, pos: i64, use_graph: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
-    let pos_arr: Vec<i64> = [pos]
-    let _ = BlCuda.upload_i64(b.d_tokens, tokens, b.m.to_i64())
-    let _ = BlCuda.upload_i64(b.d_pos, pos_arr, 1)
+    if pos < 0 || pos + b.m.to_i64() > st.max_ctx.to_i64() {
+        fail LoadError { msg: "step: position outside the allocated context" }
+    }
+    if tokens.len() != b.m.to_u64() { fail LoadError { msg: "step: wrong number of input IDs" } }
+    if b.m == 1 {
+        if BlCuda.seed_step(b.d_tokens, b.d_pos, tokens[0], pos) != 0 {
+            fail LoadError { msg: "step: failed to submit token" }
+        }
+    } else if BlCuda.upload_i64(b.d_tokens, tokens, b.m.to_i64()) != 0 || BlCuda.upload_i64(b.d_pos, [pos], 1) != 0 {
+        fail LoadError { msg: "step: failed to upload block" }
+    }
     let rc = if use_graph && b.graph_exec != 0 {
         BlCuda.graph_launch(b.graph_exec)
     } else {
@@ -861,4 +1048,20 @@ pub fn step_tokens(w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
         fail LoadError { msg: "download next_tokens failed" }
     }
     out
+}
+
+test "prefix boundaries preserve the prefill math and checkpoint floor" {
+    let old: Vec<i64> = Vec.filled(2048, 3)
+    assert cached_prefix(old, old, 1536, 0) == 2048
+    assert cached_prefix(old, Vec.filled(1536, 3), 1536, 0) == 0
+    assert cached_prefix(old, Vec.filled(1537, 3), 1536, 0) == 1536
+    assert cached_prefix(old, Vec.filled(1608, 3), 1536, 0) == 1536
+    assert cached_prefix(old, Vec.filled(1609, 3), 1536, 0) == 1600
+    assert cached_prefix(old, Vec.filled(2112, 3), 1536, 0) == 2048
+    assert cached_prefix(old, Vec.filled(2304, 9), 1536, 0) == 0
+    assert cached_prefix(old, Vec.filled(1200, 3), 1536, 1024) == 1024
+    assert cached_prefix(old, Vec.filled(1000, 3), 1536, 1024) == 0
+    assert cached_prefix(old, Vec.filled(1024, 3), 1536, 1024) == 0
+    assert oldest_checkpoint(1536, 1600, 1700) == 1536
+    assert oldest_checkpoint(1536, 0, 1700) == 1188
 }

@@ -684,14 +684,62 @@ pub fn resolve_reasoning_effort(raw_effort: str, enable_thinking: i32) -> str {
     e
 }
 
-pub fn render_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, effort_str: str) -> Vec<i64> {
-    let out: Vec<i64> = []
-    let effort_emitted = false
+// The cache holds one rendered prompt, never generated text. Cuts point
+// just past each complete message, before the final assistant prefix.
+pub struct RenderedPrompt {
+    pub messages: Vec<ChatMessage>
+    pub effort: str
+    pub ids: Vec<i64>
+    pub cuts: Vec<u64>
+    pub boundary: i64
+}
 
-    for msg in messages {
+pub fn empty_prompt() -> RenderedPrompt {
+    RenderedPrompt { messages: [], effort: "", ids: [], cuts: [], boundary: 0 }
+}
+
+priv fn same_message(a: ChatMessage, b: ChatMessage) -> bool {
+    a.role == b.role && a.name == b.name && a.content == b.content &&
+    a.reasoning_content == b.reasoning_content
+}
+
+pub fn render_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, effort_str: str) -> Vec<i64> {
+    let rendered = render_cached(tok, messages, effort_str, empty_prompt())
+    rendered.ids
+}
+
+pub fn render_cached(tok: Tokenizer, messages: Vec<ChatMessage>, effort_str: str,
+                     previous: RenderedPrompt) -> RenderedPrompt {
+    // BPE never spans a message boundary. Reuse only whole, unchanged
+    // messages from the same cache key and reasoning template.
+    let common: u64 = 0
+    if previous.effort == effort_str {
+        while common < previous.messages.len() && common < messages.len() &&
+              same_message(previous.messages[common], messages[common]) {
+            common += 1
+        }
+        if common > 0 && common == previous.messages.len() && common == messages.len() {
+            return previous.clone()
+        }
+    }
+
+    let out: Vec<i64> = []
+    let cuts: Vec<u64> = []
+    let boundary: i64 = 0
+    let effort_emitted = false
+    let system_end: i64 = 0
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        boundary = out.len().to_i64()
         if !effort_emitted && msg.role != "system" {
-            push_effort_prompt(tok, effort_str, mut out)
+            system_end = boundary
+            if i >= common { push_effort_prompt(tok, effort_str, mut out) }
             effort_emitted = true
+        }
+        if i < common {
+            for j in out.len()..previous.cuts[i] { out.push(previous.ids[j]) }
+            cuts.push(out.len())
+            continue
         }
         let rtok: i64 = if msg.role == "system" {
             TOK_MSG_SYSTEM
@@ -730,7 +778,11 @@ pub fn render_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, effort_str
         if msg.role == "assistant" {
             out.push(TOK_END_SAMPLING)
         }
+        cuts.push(out.len())
     }
+
+    if system_end >= PREFILL_HALF.to_i64() { boundary = system_end }
+    boundary = (boundary / 64) * 64
 
     if !effort_emitted {
         push_effort_prompt(tok, effort_str, mut out)
@@ -743,5 +795,5 @@ pub fn render_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, effort_str
         out.push(TOK_CONTENT_TEXT)
     }
 
-    out
+    RenderedPrompt { messages: messages.clone(), effort: effort_str.clone(), ids: out, cuts: cuts, boundary: boundary }
 }

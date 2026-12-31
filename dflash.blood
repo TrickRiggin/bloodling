@@ -66,9 +66,9 @@ pub struct DFlashState {
     pub v_rings: Vec<u64>        // 5 layers: [2048, 1024] BF16
     pub d_anchor: u64            // [1] i64
     pub d_frontier: u64          // [1] i64
-    pub d_ctx_fc: u64            // [8, 2304] BF16
-    pub d_ctx_h: u64             // [8, 2304] BF16
-    pub d_ctx_kv: u64            // [8, 2048] BF16
+    pub d_ctx_fc: u64            // [PREFILL_CHUNK, 2304] BF16
+    pub d_ctx_h: u64             // [PREFILL_CHUNK, 2304] BF16
+    pub d_ctx_kv: u64            // [PREFILL_CHUNK, 2048] BF16
     pub d_x: u64                 // [8, 2304] BF16
     pub d_n: u64                 // [8, 2304] BF16
     pub d_conv_proj: u64         // [8, 576] BF16
@@ -245,9 +245,9 @@ pub fn create_dflash_state() -> DFlashState needs { BlCuda } fails { LoadError }
     let hu = H.to_u64()
     let d_anchor    = df_alloc_z(mut allocs, 8)?
     let d_frontier  = df_alloc_z(mut allocs, 8)?
-    let d_ctx_fc    = df_alloc_z(mut allocs, bu * hu * 2)?
-    let d_ctx_h     = df_alloc_z(mut allocs, bu * hu * 2)?
-    let d_ctx_kv    = df_alloc_z(mut allocs, bu * (2 * DF_KV_DIM).to_u64() * 2)?
+    let d_ctx_fc    = df_alloc_z(mut allocs, PREFILL_CHUNK.to_u64() * hu * 2)?
+    let d_ctx_h     = df_alloc_z(mut allocs, PREFILL_CHUNK.to_u64() * hu * 2)?
+    let d_ctx_kv    = df_alloc_z(mut allocs, PREFILL_CHUNK.to_u64() * (2 * DF_KV_DIM).to_u64() * 2)?
     let d_x         = df_alloc_z(mut allocs, bu * hu * 2)?
     let d_n         = df_alloc_z(mut allocs, bu * hu * 2)?
     let d_conv_proj = df_alloc_z(mut allocs, bu * DF_CONV_PROJ.to_u64() * 2)?
@@ -292,7 +292,7 @@ pub fn free_dflash_state(dfs: DFlashState) needs { BlCuda } {
     for p in dfs.allocs { let _ = BlCuda.free(p) }
 }
 
-// Commit n_toks (1..8) accepted target hidden taps [n_toks, 4, 2304] into all 5 DFlash2 KV rings at pos0.
+// Commit n_toks (1..PREFILL_CHUNK) target hidden taps [n_toks, 4, 2304] into all 5 DFlash2 KV rings at pos0.
 pub fn commit_dflash_context(df: DFlashWeights, dfs: DFlashState,
                              taps_bf16: u64, pos0: i64, n_toks: i32) -> i32 needs { BlCuda } {
     if n_toks <= 0 { return 0 }
@@ -374,10 +374,9 @@ pub fn capture_dflash_graph(w: ModelWeights, df: DFlashWeights, mut dfs: DFlashS
         dfs.graph_exec = 0
     }
     // Warm up lazy topk scratch before graph capture
-    let _ = BlCuda.upload_i64(dfs.d_anchor, [1], 1)
-    let _ = BlCuda.upload_i64(dfs.d_frontier, [1], 1)
-    let _ = launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal)
-    let _ = BlCuda.sync()
+    if BlCuda.seed_step(dfs.d_anchor, dfs.d_frontier, 1, 1) != 0 ||
+       launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal) != 0 ||
+       BlCuda.sync() != 0 { return false }
 
     if BlCuda.graph_begin() != 0 { return false }
     let rc = launch_dflash_draft(w, df, dfs, use_embed_norm, is_causal)
@@ -393,8 +392,9 @@ pub fn capture_dflash_graph(w: ModelWeights, df: DFlashWeights, mut dfs: DFlashS
 pub fn draft_block_8(w: ModelWeights, df: DFlashWeights, dfs: DFlashState,
                      anchor: i64, frontier: i64, use_graph: bool,
                      use_embed_norm: bool, is_causal: bool) -> Vec<i64> needs { BlCuda } fails { LoadError } {
-    let _ = BlCuda.upload_i64(dfs.d_anchor, [anchor], 1)
-    let _ = BlCuda.upload_i64(dfs.d_frontier, [frontier], 1)
+    if BlCuda.seed_step(dfs.d_anchor, dfs.d_frontier, anchor, frontier) != 0 {
+        fail LoadError { msg: "dflash: failed to submit anchor and position" }
+    }
     let rc = if use_graph && dfs.graph_exec != 0 {
         BlCuda.graph_launch(dfs.graph_exec)
     } else {

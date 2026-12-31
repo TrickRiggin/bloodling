@@ -17,6 +17,8 @@ import urllib.request
 from pathlib import Path
 import numpy as np
 
+from bench_server import PROMPTS
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bloodling_bin"
 MODEL_DIR = os.environ.get("INKLING_MODEL_DIR", os.path.expanduser("~/models/hf/Inkling-2-Mini"))
@@ -37,6 +39,8 @@ def test_gpu_sampler():
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
     ]
     lib.bl_spec_sample_block.restype = ctypes.c_int32
+    lib.bl_sample_round.argtypes = lib.bl_spec_sample_block.argtypes + [ctypes.c_uint64]
+    lib.bl_sample_round.restype = ctypes.c_int32
 
     rng = np.random.default_rng(20261230)
     V = 2048
@@ -97,6 +101,40 @@ def test_gpu_sampler():
     max_err = float(np.max(np.abs(p_emp - p_true)))
     print(f"  PASS [bl_spec_sample_block exact target dist N={N}] max_prob_err={max_err:.4f} (emp={np.round(p_emp,3)} vs true={np.round(p_true,3)})")
     assert max_err < 0.025, f"distribution drift too large: {max_err} ({p_emp} vs {p_true})"
+
+    # Pin the seeded rejection position and correction token against the
+    # launch build (6011bea). Each case has one flat 200,058-token row,
+    # overflowing the fast nucleus list. All earlier rows accept.
+    vocab = 200058
+    expected = (146703, 66586, 172363, 162128, 94835, 17040, 182431, 6479)
+    proposals = tk.GpuBuf.from_array(lib, np.arange(7, dtype=np.int64))
+    for row, want in enumerate(expected):
+        scores = np.zeros((8, vocab), dtype=np.float32)
+        np.fill_diagonal(scores, 40.)
+        scores[row, :] = 0.
+        d_scores = tk.GpuBuf.from_array(lib, scores)
+        assert lib.bl_spec_sample_block(d_scores.ptr, 8, vocab, proposals.ptr, .7, .95, 1234,
+                                        d_acc.ptr, d_bon.ptr) == 0
+        got = (int(d_acc.download_i32((1,))[0]), int(d_bon.download_i64((1,))[0]))
+        assert got == (row, want), (row, want, got)
+        # Every partial width either finalizes the very same correction
+        # or requests a full replay. Never read logits beyond the cutoff.
+        for width in range(1, 9):
+            d_width = tk.GpuBuf.from_array(lib, np.array([width], dtype=np.int64))
+            assert lib.bl_sample_round(d_scores.ptr, 8, vocab, proposals.ptr, .7, .95, 1234,
+                                       d_acc.ptr, d_bon.ptr, d_width.ptr) == 0
+            partial = (int(d_acc.download_i32((1,))[0]), int(d_bon.download_i64((1,))[0]))
+            expected_pair = (row, want) if width > row else (width, -2)
+            assert partial == expected_pair, (row, width, partial)
+            d_width.free()
+        d_scores.free()
+    d_ties = tk.GpuBuf.from_array(lib, np.zeros((8, 512), dtype=np.float32))
+    assert lib.bl_spec_sample_block(d_ties.ptr, 8, 512, proposals.ptr, 0., 1., 1234,
+                                    d_acc.ptr, d_bon.ptr) == 0
+    assert d_acc.download_i32((1,))[0] == 1 and d_bon.download_i64((1,))[0] == 0
+    proposals.free()
+    d_ties.free()
+    print("  PASS [seeded 200,058-way ties, first rejection, all accepted, greedy tie order]")
 
     for buf in [d_log, d_dr, d_acc, d_bon, d_logs, d_d1]:
         buf.free()
@@ -279,16 +317,10 @@ def test_live_server():
         print(f"  PASS [multi-turn sampled T=0.6 SSE] content={r_samp['content'][:110]!r} usage={r_samp['usage']}")
 
         # Live HTTP SSE benchmark on matched greedy_512 and sampled_512 (exact bench_inkling_5090 prompts!)
-        code_chat = [
-            ("chat-trench", "Write a clear, detailed 400-word explanation of how underground utility locating works before trenching, including potholing, tolerance zones, and why hand digging is required near marked lines."),
-            ("chat-cooling", "Write a clear, detailed 400-word explanation of why a desktop GPU running local LLM inference gets hotter during long prompt prefill than during single-user token generation."),
-            ("code-parser", "Write a complete, well-structured Python module (no external dependencies) that parses a streaming Server-Sent Events (SSE) HTTP byte stream, handles multi-line data fields, comments, retry values, and incomplete UTF-8 chunk boundaries, and includes unit tests using unittest."),
-            ("code-ring", "Write a complete Python CLI script that reads Linux /sys/class/infiniband port states and rates across multiple hosts in parallel using ThreadPoolExecutor, compares against an expected ring topology JSON, and outputs a summary table and JSON report with exit code 1 on any degraded link."),
-        ]
         for label, temp, top_p in [("LIVE_HTTP_GREEDY_512", 0.0, 1.0), ("LIVE_HTTP_SAMPLED_512", 0.7, 0.95)]:
             tot_c, tot_d = 0, 0.0
             print(f"\n  --- {label} (T={temp}, top_p={top_p}) ---")
-            for name, prompt in code_chat:
+            for name, prompt in PROMPTS:
                 res = http_sse({
                     "model": "Inkling-2-Mini",
                     "messages": [{"role": "user", "content": prompt}],
@@ -304,7 +336,7 @@ def test_live_server():
                 tot_c += ct
                 tot_d += res["decode_s"] or 0.0
                 print(f"    {name:14s}: comp={ct:3d} reas={res['usage']['completion_tokens_details']['reasoning_tokens']:3d} ttft={res['ttft_ms']:5.1f}ms post_first={tps:6.1f} tok/s")
-            print(f"  >>> {label} AGGREGATE ({tot_c} toks): {tot_c / tot_d:.2f} tok/s <<<")
+            print(f"  >>> {label} AGGREGATE ({tot_c} tokens, excluding first per request): {(tot_c - len(PROMPTS)) / tot_d:.2f} tok/s <<<")
 
     finally:
         srv.terminate()

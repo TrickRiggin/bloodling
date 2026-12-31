@@ -17,6 +17,16 @@ priv fn parse_i64_list(s: str) -> Vec<i64> fails { ParseError } {
     out
 }
 
+// Keep the CLI context allocation and CUDA's signed 32-bit positions
+// in agreement. An invalid explicit size must never select a default.
+priv fn parse_size(value: str, minimum: i64) -> i32 fails { ParseError } {
+    let n = std.num.parse_i64(value) catch {
+        _ => fail ParseError { msg: "expected integer size, got: $value" }
+    }
+    if n < minimum || n > 2147483647 { fail ParseError { msg: "size $n outside $minimum..2147483647" } }
+    n.to_i32()
+}
+
 priv fn cmd_info(model_dir: str) -> u8 needs { std.sys.Stdio, BlCuda } fails { std.sys.IoError, ParseError } {
     let major: i32 = 0
     let minor: i32 = 0
@@ -37,6 +47,18 @@ priv fn cmd_info(model_dir: str) -> u8 needs { std.sys.Stdio, BlCuda } fails { s
     0
 }
 
+// Both diagnostic commands use absolute positions for full attention.
+// Include the last speculative block or timing loop in the allocation.
+priv fn diagnostic_context(prompt: Vec<i64>, steps: i32, extra: i64) -> i32 fails { LoadError } {
+    if prompt.len() == 0 || steps < 0 { fail LoadError { msg: "invalid prompt or step count" } }
+    for id in prompt {
+        if id < 0 || id >= VOCAB.to_i64() { fail LoadError { msg: "token $id outside the embedding table" } }
+    }
+    let need = prompt.len().to_i64() + steps.to_i64() + extra
+    if need > 2147483647 { fail LoadError { msg: "requested context exceeds i32 position capacity" } }
+    need.to_i32()
+}
+
 // Phase 2: Lossless DFlash2 parallel block-8 speculative decoding + exact M=1 parity proof + benchmark!
 priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
                  dense_fp8: bool, use_embed_norm: bool, is_causal: bool) -> u8
@@ -44,6 +66,8 @@ priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
     fails { std.sys.IoError, LoadError, ParseError }
 {
     let prompt = parse_i64_list(prompt_csv)?
+    if steps <= 0 { fail LoadError { msg: "spec needs a positive step count" } }
+    let max_ctx = diagnostic_context(prompt, steps, 8)?
     let plan = build_visit_plan()
 
     let t0 = BlCuda.timer_ns()
@@ -55,7 +79,7 @@ priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
     let df_mib = df.total_vram_bytes / (1024 * 1024)
     std.sys.Stdio.write_out("Loaded Inkling-2-Mini + DFlash2 (dense_fp8=$dense_fp8): ${tot_mib} MiB (drafter=${df_mib} MiB) in ${load_ms} ms\n")?
 
-    let st = create_kv_state(4096)?
+    let st = create_kv_state(max_ctx)?
     let b1 = create_work_bufs(1, plan)?
     let b8 = create_work_bufs(8, plan)?
     let b_pf = create_prefill_bufs(PREFILL_CHUNK, plan)?
@@ -136,7 +160,7 @@ priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
         // Exact rollback of target KV/conv state + commit accepted taps to DFlash2 context rings
         // (no BlCuda.sync needed: draft_block_8 runs in-order on the same CUDA stream!)
         let tc0 = BlCuda.timer_ns()
-        spec_rollback_to(st, spos, n_commit)?
+        spec_rollback_to(st, n_commit)?
         if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 {
             fail LoadError { msg: "commit_dflash_context post-verify failed" }
         }
@@ -158,6 +182,9 @@ priv fn cmd_spec(model_dir: str, dflash_dir: str, prompt_csv: str, steps: i32,
 
     // 3. Bit-exact token-by-token lossless verification against baseline M=1!
     let mismatches: i32 = 0
+    if base_gen.len() != spec_gen.len() || base_gen.len() != steps.to_u64() + 1 {
+        fail LoadError { msg: "incomplete speculative comparison" }
+    }
     let cmp_len = base_gen.len()
     for i in 0..cmp_len {
         if spec_gen[i] != base_gen[i] {
@@ -194,6 +221,7 @@ priv fn cmd_verify_tokens(model_dir: str, prompt_csv: str, steps: i32, dense_fp8
     fails { std.sys.IoError, LoadError, ParseError }
 {
     let prompt = parse_i64_list(prompt_csv)?
+    let max_ctx = diagnostic_context(prompt, steps, 18 * 8)?
     let plan = build_visit_plan()
 
     let t0 = BlCuda.timer_ns()
@@ -203,7 +231,7 @@ priv fn cmd_verify_tokens(model_dir: str, prompt_csv: str, steps: i32, dense_fp8
     let vram_mib = w.total_vram_bytes / (1024 * 1024)
     std.sys.Stdio.write_out("Loaded Inkling-2-Mini (dense_fp8=$dense_fp8): ${vram_mib} MiB in ${load_ms} ms\n")?
 
-    let st = create_kv_state(4096)?
+    let st = create_kv_state(max_ctx)?
     let b1 = create_work_bufs(1, plan)?
     let b8 = create_work_bufs(8, plan)?
     let b_pf = create_prefill_bufs(PREFILL_CHUNK, plan)?
@@ -248,6 +276,7 @@ priv fn cmd_verify_tokens(model_dir: str, prompt_csv: str, steps: i32, dense_fp8
             if blk_out[k] != gen[k + 1] { mismatches += 1 }
         }
         std.sys.Stdio.write_out("SPEC_M8_PARITY_MISMATCHES=$mismatches/8\n")?
+        if mismatches != 0 { fail LoadError { msg: "M=8 verification diverged from M=1" } }
     }
 
     // 3. Timed M=1 decode benchmark (eager vs CUDA graph!)
@@ -337,6 +366,10 @@ priv fn cmd_prefill_bench(model_dir: str, lens_csv: str, dense_fp8: bool, max_ct
     fails { std.sys.IoError, LoadError, ParseError }
 {
     let lens = parse_i64_list(lens_csv)?
+    if max_ctx <= 0 { fail LoadError { msg: "max_ctx must be positive" } }
+    for n in lens {
+        if n <= 0 { fail LoadError { msg: "prefill lengths must be positive" } }
+    }
     let plan = build_visit_plan()
     let has_df = dflash_dir.len() > 0
 
@@ -356,10 +389,11 @@ priv fn cmd_prefill_bench(model_dir: str, lens_csv: str, dense_fp8: bool, max_ct
     let used_mib = (total_b - free_b) / (1024 * 1024)
     std.sys.Stdio.write_out("PREFILL_BENCH: dense_fp8=$dense_fp8 max_ctx=$max_ctx chunk=$PREFILL_CHUNK dflash=$has_df load=${load_ms}ms vram_used=${used_mib}MiB vram_free=${free_mib}MiB\n")?
 
-    // Warmup + capture prefill CUDA Graphs (512 & 1024) once!
+    // Warm up the prefill workspace and capture common graph sizes.
     let gpf_ok = capture_prefill_graphs(w, st, mut b_pf, b1, plan)
     let warm: Vec<i64> = []
-    for i in 0..1024 { warm.push(200002 + (i.to_i64() % 1000)) }
+    let warm_len = if max_ctx < PREFILL_CHUNK { max_ctx } else { PREFILL_CHUNK }
+    for i in 0..warm_len.to_u64() { warm.push(1000 + (i.to_i64() % 1000)) }
     reset_kv_state(st)
     let _ = prefill_prompt_chunked(w, st, b1, b_pf, plan, warm)?
     let _ = BlCuda.sync()
@@ -515,8 +549,9 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                     }
                     let s_xm = BlCuda.debug_sum_bf16(b1.xm, H.to_i64())
                     let _ = BlCuda.router(b1.xm, 1, layer.router_w, layer.router_bias, b1.idx, b1.wts)
-                    let _ = BlCuda.moe_up(b1.xm, 1, b1.idx, layer.w13, layer.w13_scale, layer.w13_factor, layer.expert_fmt, b1.act)
-                    let _ = BlCuda.moe_down(b1.act, 1, b1.idx, b1.wts, layer.w2, layer.w2_scale, layer.w2_factor, layer.expert_fmt, layer.mlp_conv, st.conv_mlp[vi], b1.y2)
+                    let _ = BlCuda.moe(b1.xm, 1, b1.idx, b1.wts, layer.w13, layer.w13_scale, layer.w13_factor,
+                                       layer.w2, layer.w2_scale, layer.w2_factor, layer.expert_fmt, layer.mlp_conv,
+                                       st.conv_mlp[vi], b1.act, b1.y2)
                     let s_y2 = BlCuda.debug_sum_f32(b1.y2, H.to_i64())
                     std.sys.Stdio.write_out("v=$vi l=$l p=$p xin=$s_xin proj=$s_proj attn=$s_attn y=$s_y xm=$s_xm y2=$s_y2\n")?
                 }
@@ -531,7 +566,7 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                 let mdir = args[1]
                 let csv = args[2]
                 let steps: i32 = if args.len() > 3 {
-                    (std.num.parse_i64(args[3]) catch { _ => 32 }).to_i32()
+                    parse_size(args[3], 0)?
                 } else { 32 }
                 let fp8 = if args.len() > 4 { args[4] != "bf16" } else { true }
                 return cmd_verify_tokens(mdir, csv, steps, fp8)?
@@ -545,7 +580,7 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                 let ddir = args[2]
                 let csv = args[3]
                 let steps: i32 = if args.len() > 4 {
-                    (std.num.parse_i64(args[4]) catch { _ => 64 }).to_i32()
+                    parse_size(args[4], 1)?
                 } else { 64 }
                 let fp8 = if args.len() > 5 { args[5] != "bf16" } else { true }
                 let use_en = if args.len() > 6 { args[6] != "0" } else { true }
@@ -576,14 +611,14 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                 let lens_csv = args[2]
                 let fp8 = if args.len() > 3 { args[3] != "bf16" } else { true }
                 let max_ctx: i32 = if args.len() > 4 {
-                    (std.num.parse_i64(args[4]) catch { _ => 65536 }).to_i32()
+                    parse_size(args[4], 1)?
                 } else { 65536 }
                 let ddir = if args.len() > 5 { args[5] } else { "" }
                 return cmd_prefill_bench(mdir, lens_csv, fp8, max_ctx, ddir)?
             }
             if args[0] == "serve" {
                 if args.len() < 3 {
-                    std.sys.Stdio.write_out("usage: bloodling serve <model_dir> <dflash_dir> [port=18090] [fp8|bf16] [host=127.0.0.1] [max_ctx=65536]\n")?
+                    std.sys.Stdio.write_out("usage: bloodling serve <model_dir> <dflash_dir> [port=18090] [fp8|bf16] [host=127.0.0.1] [max_ctx=65536] [cache|no-cache]\n")?
                     return 2
                 }
                 let mdir = args[1]
@@ -594,9 +629,14 @@ pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError } {
                 let fp8 = if args.len() > 4 { args[4] != "bf16" } else { true }
                 let host = if args.len() > 5 { args[5] } else { "127.0.0.1" }
                 let max_ctx: i32 = if args.len() > 6 {
-                    (std.num.parse_i64(args[6]) catch { _ => 65536 }).to_i32()
+                    parse_size(args[6], 1)?
                 } else { 65536 }
-                return cmd_serve(mdir, ddir, host, port, fp8, max_ctx)?
+                let mode = if args.len() > 7 { args[7] } else { "cache" }
+                if mode != "cache" && mode != "no-cache" {
+                    std.sys.Stdio.write_out("expected cache or no-cache\n")?
+                    return 2
+                }
+                return cmd_serve(mdir, ddir, host, port, fp8, max_ctx, mode == "cache")?
             }
             std.sys.Stdio.write_out("usage: bloodling [info | verify | spec | prefill | tokenize | serve]\n")?
             1

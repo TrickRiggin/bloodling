@@ -46,6 +46,11 @@ int32_t bl_compute_nvfp4_factor(uint64_t amax_f32, uint64_t denom_f32, int32_t d
 
 // ---- CUDA Graph capture & replay (driven by Blood's 48-visit loop) ----
 int32_t  bl_graph_begin(void);
+// Conditional verification. End the capture even if a branch fails.
+uint64_t bl_adaptive_begin(uint64_t width_i64);
+int32_t  bl_adaptive_branch(uint64_t capture, int32_t width);
+uint64_t bl_adaptive_end(uint64_t capture, int32_t success);
+int32_t  bl_prefill_graph_begin(uint64_t cursor);
 uint64_t bl_graph_end(void);
 int32_t  bl_graph_launch(uint64_t graph_exec);
 int32_t  bl_graph_destroy(uint64_t graph_exec);
@@ -104,15 +109,21 @@ int32_t bl_head_raw(uint64_t x_bf16, int32_t M,
                     uint64_t w_data, uint64_t w_scale_f32, int32_t vocab,
                     uint64_t out_logits_f32);
 
-// ---- Speculative rollback helpers (exact across 1024-token sliding ring wraparound!) ----
+// ---- Speculative rollback helpers (1,024-token window in a 2,048-row ring) ----
 int32_t bl_set_spec_record(int32_t enable);
-int32_t bl_spec_save_rings(uint64_t ring_k_tbl, uint64_t ring_v_tbl, uint64_t ring_kpos_tbl,
-                           uint64_t bak_k, uint64_t bak_v, uint64_t bak_kpos, int64_t pos);
-int32_t bl_spec_rollback(uint64_t ring_k_tbl, uint64_t ring_v_tbl, uint64_t ring_kpos_tbl,
-                         uint64_t bak_k, uint64_t bak_v, uint64_t bak_kpos,
-                         uint64_t conv_k_tbl, uint64_t conv_v_tbl,
-                         uint64_t conv_attn_tbl, uint64_t conv_mlp_tbl,
-                         int64_t pos, int32_t n_commit);
+int32_t bl_rollback_convs(uint64_t ck, uint64_t cv, uint64_t ca, uint64_t cm, int32_t keep);
+int32_t bl_seed_step(uint64_t tokens, uint64_t position, int64_t anchor, int64_t pos);
+
+// ---- Single-prompt prefix state (set positions=0 for DFlash KV) ----
+uint64_t bl_prefix_bytes();
+int32_t bl_prefix_fir(uint64_t cache, uint64_t ck, uint64_t cv, uint64_t ca, uint64_t cm,
+                      int64_t end, int32_t kind, int32_t save);
+int32_t bl_prefix_visit(uint64_t cache, int32_t visit, uint64_t cursor, int32_t m,
+                        uint64_t proj, int32_t rows);
+int32_t bl_prefix_kv(uint64_t cache, uint64_t keys, uint64_t values, uint64_t positions,
+                     int64_t start, int32_t count, int32_t restore, int32_t pinned);
+int32_t bl_prefill_input(uint64_t prompt, uint64_t tokens, uint64_t cursor,
+                         int64_t pos, int64_t total, int32_t m);
 
 // ---- DFlash2 parallel block-8 diffusion drafter kernels ----
 int32_t bl_df_linear(uint64_t x_bf16, int32_t M, int32_t K,
@@ -163,11 +174,16 @@ int32_t bl_spec_sample_block(uint64_t logits_f32, int32_t M, int32_t vocab,
                              uint64_t rng_seed,
                              uint64_t out_accepted_i32,
                              uint64_t out_bonus_i64);
+// When all verified proposals match but a row is missing, return bonus
+// -2 so the caller can replay the original full round with the same seed.
+int32_t bl_sample_round(uint64_t logits_f32, int32_t M, int32_t vocab, uint64_t drafts_i64,
+                        float temperature, float top_p, uint64_t rng_seed, uint64_t out_accepted_i32,
+                        uint64_t out_bonus_i64, uint64_t width_i64);
 float   bl_debug_sum_f32(uint64_t dptr, int64_t count);
 float   bl_debug_sum_bf16(uint64_t dptr, int64_t count);
 
-// ---- Attention kernel (sliding ring + full attention, M = 1..8 causal) ----
-// is_full: 0 = sliding window (1024 ring, static sconv, no tau), 1 = full (max_ctx, dynamic sconv, tau log scaling)
+// ---- Attention kernel (causal sliding and full attention, M = 1..1024) ----
+// is_full: 0 = sliding window (1024 window, 2048 ring, static sconv, no tau), 1 = full (max_ctx, dynamic sconv, tau log scaling)
 int32_t bl_attn_decode(uint64_t proj_f32, int32_t M, int32_t proj_rows, int32_t is_full,
                        uint64_t q_scale_f32, uint64_t r_scale_f32, uint64_t rel_proj_f32,
                        uint64_t k_conv_f32, uint64_t v_conv_f32,
@@ -178,8 +194,13 @@ int32_t bl_attn_decode(uint64_t proj_f32, int32_t M, int32_t proj_rows, int32_t 
                        uint64_t workspace, uint64_t workspace_bytes,
                        uint64_t out_bf16);
 
-// ---- MoE routed expert kernels (NVFP4 layers 0-19, MXFP8 layers 20-23, M = 1..8) ----
+// ---- MoE routed expert kernels (NVFP4 layers 0-19, MXFP8 layers 20-23, M = 1..1024) ----
 // fmt: 0 = NVFP4, 1 = MXFP8
+int32_t bl_moe(uint64_t x_bf16, int32_t M, uint64_t idx_i32, uint64_t wts_f32,
+               uint64_t w13_data, uint64_t w13_scale, uint64_t w13_factor_f32,
+               uint64_t w2_data, uint64_t w2_scale, uint64_t w2_factor_f32, int32_t fmt,
+               uint64_t conv_w_f32, uint64_t conv_state_f32, uint64_t act_bf16, uint64_t out_f32);
+
 int32_t bl_moe_up(uint64_t x_bf16, int32_t M,
                   uint64_t idx_i32,
                   uint64_t w13_data, uint64_t w13_scale, uint64_t w13_factor_f32,

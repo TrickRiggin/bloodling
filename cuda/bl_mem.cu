@@ -11,6 +11,9 @@
 namespace bl {
 cudaStream_t g_stream = nullptr;
 int32_t g_spec_record = 0;
+cudaGraphConditionalHandle g_draft_width = 0;
+int64_t *g_width_out = nullptr;
+const int64_t *g_prefill_cursor = nullptr;
 }
 
 namespace {
@@ -19,6 +22,13 @@ struct MmapFile {
     int fd;
     void *base;
     size_t size;
+};
+
+struct AdaptiveCapture {
+    cudaGraph_t root = nullptr;
+    cudaGraph_t *bodies = nullptr; // owned by the switch node
+    int branches = 0;
+    bool active = false;
 };
 
 struct GraphHandle {
@@ -81,61 +91,23 @@ __global__ void compute_nvfp4_factor_kernel(const float *amax, const float *deno
     }
 }
 
-__global__ void spec_save_rings_kernel(const uint64_t *ring_k_tbl, const uint64_t *ring_v_tbl,
-                                       const uint64_t *ring_kpos_tbl,
-                                       __nv_bfloat16 *bak_k, __nv_bfloat16 *bak_v,
-                                       int64_t *bak_kpos, int64_t pos) {
-    int r = blockIdx.x; // 0..39
-    const __nv_bfloat16 *kr = reinterpret_cast<const __nv_bfloat16 *>(static_cast<uintptr_t>(ring_k_tbl[r]));
-    const __nv_bfloat16 *vr = reinterpret_cast<const __nv_bfloat16 *>(static_cast<uintptr_t>(ring_v_tbl[r]));
-    const int64_t *kp = reinterpret_cast<const int64_t *>(static_cast<uintptr_t>(ring_kpos_tbl[r]));
-    for (int s = 0; s < 8; ++s) {
-        int64_t slot = (pos + s) % bl::RING_CAP;
-        if (threadIdx.x == 0) bak_kpos[r * 8 + s] = kp[slot];
-        for (int c = threadIdx.x; c < bl::KV_DIM; c += 256) {
-            bak_k[(r * 8 + s) * bl::KV_DIM + c] = kr[slot * bl::KV_DIM + c];
-            bak_v[(r * 8 + s) * bl::KV_DIM + c] = vr[slot * bl::KV_DIM + c];
-        }
-    }
+// A verification block cannot overwrite a live sliding key. Any rejected
+// positions ahead of the committed frontier are causally masked and will
+// be overwritten before use. Only the three live FIR taps need restoring.
+static_assert(bl::RING_CAP >= bl::WINDOW + 8);
+__global__ void rollback_convs_kernel(const uint64_t *ck, const uint64_t *cv,
+                                      const uint64_t *ca, const uint64_t *cm, int keep) {
+    int v = blockIdx.x, kind = blockIdx.y / 3, row = blockIdx.y % 3;
+    int width = (kind < 2 ? bl::KV_DIM : bl::H) / 4;
+    const uint64_t *table = kind == 0 ? ck : kind == 1 ? cv : kind == 2 ? ca : cm;
+    auto state = reinterpret_cast<float4 *>(table[v]);
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        state[row * width + i] = state[(3 + keep + row) * width + i];
 }
 
-__global__ void spec_rollback_rings_kernel(const uint64_t *ring_k_tbl, const uint64_t *ring_v_tbl,
-                                           const uint64_t *ring_kpos_tbl,
-                                           const __nv_bfloat16 *bak_k, const __nv_bfloat16 *bak_v,
-                                           const int64_t *bak_kpos, int64_t pos, int32_t n_commit) {
-    int r = blockIdx.x; // 0..39
-    __nv_bfloat16 *kr = reinterpret_cast<__nv_bfloat16 *>(static_cast<uintptr_t>(ring_k_tbl[r]));
-    __nv_bfloat16 *vr = reinterpret_cast<__nv_bfloat16 *>(static_cast<uintptr_t>(ring_v_tbl[r]));
-    int64_t *kp = reinterpret_cast<int64_t *>(static_cast<uintptr_t>(ring_kpos_tbl[r]));
-    for (int s = n_commit; s < 8; ++s) {
-        int64_t slot = (pos + s) % bl::RING_CAP;
-        if (threadIdx.x == 0) kp[slot] = bak_kpos[r * 8 + s];
-        for (int c = threadIdx.x; c < bl::KV_DIM; c += 256) {
-            kr[slot * bl::KV_DIM + c] = bak_k[(r * 8 + s) * bl::KV_DIM + c];
-            vr[slot * bl::KV_DIM + c] = bak_v[(r * 8 + s) * bl::KV_DIM + c];
-        }
-    }
-}
-
-__global__ void spec_rollback_convs_kernel(const uint64_t *conv_k_tbl, const uint64_t *conv_v_tbl,
-                                           const uint64_t *conv_attn_tbl, const uint64_t *conv_mlp_tbl,
-                                           int32_t n_commit) {
-    int v = blockIdx.x; // 0..47
-    float *ck = reinterpret_cast<float *>(static_cast<uintptr_t>(conv_k_tbl[v]));
-    float *cv = reinterpret_cast<float *>(static_cast<uintptr_t>(conv_v_tbl[v]));
-    float *ca = reinterpret_cast<float *>(static_cast<uintptr_t>(conv_attn_tbl[v]));
-    float *cm = reinterpret_cast<float *>(static_cast<uintptr_t>(conv_mlp_tbl[v]));
-    for (int j = 0; j < 3; ++j) {
-        int src = 3 + n_commit + j;
-        for (int c = threadIdx.x; c < bl::KV_DIM; c += 256) {
-            ck[j * bl::KV_DIM + c] = ck[src * bl::KV_DIM + c];
-            cv[j * bl::KV_DIM + c] = cv[src * bl::KV_DIM + c];
-        }
-        for (int c = threadIdx.x; c < bl::H; c += 256) {
-            ca[j * bl::H + c] = ca[src * bl::H + c];
-            cm[j * bl::H + c] = cm[src * bl::H + c];
-        }
-    }
+__global__ void seed_step_kernel(int64_t *tokens, int64_t *position, int64_t anchor, int64_t pos) {
+    tokens[0] = anchor;
+    position[0] = pos;
 }
 
 } // namespace
@@ -251,8 +223,9 @@ int32_t bl_download_i32(int32_t *dst, uint64_t dptr, int64_t count) {
 
 int32_t bl_download_i64(int64_t *dst, uint64_t dptr, int64_t count) {
     if (count <= 0) return 0;
-    if (bl_sync() != 0) return -1;
-    return cudaMemcpy(dst, bl::as_ptr(dptr), (size_t)count * sizeof(int64_t), cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -2;
+    if (cudaMemcpyAsync(dst, bl::as_ptr(dptr), (size_t)count * sizeof(int64_t),
+                        cudaMemcpyDeviceToHost, bl::g_stream) != cudaSuccess) return -2;
+    return bl_sync();
 }
 
 int32_t bl_download_u16(uint16_t *dst, uint64_t dptr, int64_t count) {
@@ -359,7 +332,14 @@ int32_t bl_graph_begin(void) {
     return cudaStreamBeginCapture(bl::g_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess ? 0 : -1;
 }
 
+int32_t bl_prefill_graph_begin(uint64_t cursor) {
+    if (!cursor || bl_graph_begin() != 0) return -1;
+    bl::g_prefill_cursor = bl::as_t<const int64_t>(cursor);
+    return 0;
+}
+
 uint64_t bl_graph_end(void) {
+    bl::g_prefill_cursor = nullptr;
     cudaGraph_t graph = nullptr;
     if (cudaStreamEndCapture(bl::g_stream, &graph) != cudaSuccess || graph == nullptr) return 0;
     cudaGraphExec_t exec = nullptr;
@@ -368,6 +348,77 @@ uint64_t bl_graph_end(void) {
         return 0;
     }
     return bl::to_u64(new GraphHandle{graph, exec});
+}
+
+// The GPU selector writes one conditional handle per round.
+// Record only the verification paths in SWITCH bodies. All branches
+// reuse the same buffers because at most one body is ever executed.
+uint64_t bl_adaptive_begin(uint64_t width_i64) {
+    if (!width_i64) return 0;
+    bl::g_width_out = bl::as_t<int64_t>(width_i64);
+    auto *cap = new AdaptiveCapture;
+    if (cudaGraphCreate(&cap->root, 0) != cudaSuccess ||
+        cudaGraphConditionalHandleCreate(&bl::g_draft_width, cap->root, 7, cudaGraphCondAssignDefault) != cudaSuccess ||
+        cudaStreamBeginCaptureToGraph(bl::g_stream, cap->root, nullptr, nullptr, 0,
+                                      cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        bl_adaptive_end(bl::to_u64(cap), 0);
+        return 0;
+    }
+    cap->active = true;
+    return bl::to_u64(cap);
+}
+
+int32_t bl_adaptive_branch(uint64_t capture, int32_t width) {
+    auto *cap = bl::as_t<AdaptiveCapture>(capture);
+    if (!cap || !cap->active || width != cap->branches + 1 || width > 8) return -1;
+    cudaGraphNode_t last = nullptr;
+    if (width == 1) {
+        cudaStreamCaptureStatus state;
+        const cudaGraphNode_t *deps = nullptr;
+        size_t count = 0;
+        if (cudaStreamGetCaptureInfo(bl::g_stream, &state, nullptr, nullptr, &deps, nullptr, &count) != cudaSuccess ||
+            state != cudaStreamCaptureStatusActive || count != 1) return -2;
+        last = deps[0];
+    }
+    cudaGraph_t graph;
+    cap->active = false;
+    if (cudaStreamEndCapture(bl::g_stream, &graph) != cudaSuccess) return -3;
+    if (width == 1) {
+        cudaGraphNode_t node;
+        cudaGraphNodeParams params{};
+        params.type = cudaGraphNodeTypeConditional;
+        params.conditional.handle = bl::g_draft_width;
+        params.conditional.type = cudaGraphCondTypeSwitch;
+        params.conditional.size = 8;
+        bl::g_draft_width = 0;
+        bl::g_width_out = nullptr;
+        if (cudaGraphAddNode(&node, cap->root, &last, nullptr, 1, &params) != cudaSuccess) return -4;
+        cap->bodies = params.conditional.phGraph_out;
+    }
+    if (cudaStreamBeginCaptureToGraph(bl::g_stream, cap->bodies[width - 1], nullptr, nullptr, 0,
+                                      cudaStreamCaptureModeThreadLocal) != cudaSuccess) return -5;
+    cap->active = true;
+    ++cap->branches;
+    return 0;
+}
+
+uint64_t bl_adaptive_end(uint64_t capture, int32_t success) {
+    auto *cap = bl::as_t<AdaptiveCapture>(capture);
+    if (!cap) return 0;
+    bl::g_draft_width = 0;
+    bl::g_width_out = nullptr;
+    cudaGraph_t graph;
+    if (cap->active && cudaStreamEndCapture(bl::g_stream, &graph) != cudaSuccess) success = 0;
+    cudaGraphExec_t exec = nullptr;
+    if (success && cap->branches == 8 &&
+        cudaGraphInstantiate(&exec, cap->root, nullptr, nullptr, 0) == cudaSuccess) {
+        auto result = bl::to_u64(new GraphHandle{cap->root, exec});
+        delete cap;
+        return result;
+    }
+    if (cap->root) cudaGraphDestroy(cap->root);
+    delete cap;
+    return 0;
 }
 
 int32_t bl_graph_launch(uint64_t graph_exec) {
@@ -417,41 +468,19 @@ int32_t bl_set_spec_record(int32_t enable) {
     return 0;
 }
 
-int32_t bl_spec_save_rings(uint64_t ring_k_tbl, uint64_t ring_v_tbl, uint64_t ring_kpos_tbl,
-                           uint64_t bak_k, uint64_t bak_v, uint64_t bak_kpos, int64_t pos) {
-    spec_save_rings_kernel<<<40, 256, 0, bl::g_stream>>>(
-        bl::as_t<const uint64_t>(ring_k_tbl),
-        bl::as_t<const uint64_t>(ring_v_tbl),
-        bl::as_t<const uint64_t>(ring_kpos_tbl),
-        bl::as_t<__nv_bfloat16>(bak_k),
-        bl::as_t<__nv_bfloat16>(bak_v),
-        bl::as_t<int64_t>(bak_kpos),
-        pos);
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+int32_t bl_rollback_convs(uint64_t ck, uint64_t cv, uint64_t ca, uint64_t cm, int32_t keep) {
+    if (keep < 0 || keep > 8) return -1;
+    if (keep == 8) return 0;
+    rollback_convs_kernel<<<dim3(48, 12), 256, 0, bl::g_stream>>>(
+        bl::as_t<const uint64_t>(ck), bl::as_t<const uint64_t>(cv),
+        bl::as_t<const uint64_t>(ca), bl::as_t<const uint64_t>(cm), keep);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
-int32_t bl_spec_rollback(uint64_t ring_k_tbl, uint64_t ring_v_tbl, uint64_t ring_kpos_tbl,
-                         uint64_t bak_k, uint64_t bak_v, uint64_t bak_kpos,
-                         uint64_t conv_k_tbl, uint64_t conv_v_tbl,
-                         uint64_t conv_attn_tbl, uint64_t conv_mlp_tbl,
-                         int64_t pos, int32_t n_commit) {
-    if (n_commit <= 0 || n_commit >= 8) return 0;
-    spec_rollback_rings_kernel<<<40, 256, 0, bl::g_stream>>>(
-        bl::as_t<const uint64_t>(ring_k_tbl),
-        bl::as_t<const uint64_t>(ring_v_tbl),
-        bl::as_t<const uint64_t>(ring_kpos_tbl),
-        bl::as_t<const __nv_bfloat16>(bak_k),
-        bl::as_t<const __nv_bfloat16>(bak_v),
-        bl::as_t<const int64_t>(bak_kpos),
-        pos, n_commit);
-    if (cudaGetLastError() != cudaSuccess) return -1;
-    spec_rollback_convs_kernel<<<48, 256, 0, bl::g_stream>>>(
-        bl::as_t<const uint64_t>(conv_k_tbl),
-        bl::as_t<const uint64_t>(conv_v_tbl),
-        bl::as_t<const uint64_t>(conv_attn_tbl),
-        bl::as_t<const uint64_t>(conv_mlp_tbl),
-        n_commit);
-    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+int32_t bl_seed_step(uint64_t tokens, uint64_t position, int64_t anchor, int64_t pos) {
+    seed_step_kernel<<<1, 1, 0, bl::g_stream>>>(bl::as_t<int64_t>(tokens),
+        bl::as_t<int64_t>(position), anchor, pos);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 } // extern "C"

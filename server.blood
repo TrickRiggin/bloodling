@@ -25,6 +25,7 @@ priv struct ChatReq {
     pub top_p: f32
     pub stream: bool
     pub include_usage: bool
+    pub cache_key: str
     pub effort_str: str
     pub stop_seqs: Vec<str>
     pub has_seed: bool
@@ -235,6 +236,9 @@ priv fn parse_chat_req(body: std.bytes.Bytes, max_ctx: i32) -> ChatReq fails { P
     }
 
     let model = cur.str_or("model", "Inkling-2-Mini") catch { _ => "Inkling-2-Mini" }
+    let cache_key = cur.str_or("prompt_cache_key", "") catch {
+        _ => fail ParseError { msg: "'prompt_cache_key' must be a string" }
+    }
     let stream = cur.bool_or("stream", false) catch { _ => false }
     let temp_f64 = cur.f64_or("temperature", 0.6) catch { _ => 0.6 }
     let top_p_f64 = cur.f64_or("top_p", 0.95) catch { _ => 0.95 }
@@ -378,7 +382,7 @@ priv fn parse_chat_req(body: std.bytes.Bytes, max_ctx: i32) -> ChatReq fails { P
         temperature: temp_f64.to_f32(),
         top_p: top_p_f64.to_f32(),
         stream: stream,
-        include_usage: include_usage,
+        include_usage: include_usage, cache_key: cache_key,
         effort_str: effort_str,
         stop_seqs: stop_seqs,
         has_seed: has_seed,
@@ -493,13 +497,13 @@ priv fn make_sse_chunk(req_id: str, created: i64, model: str,
     "data: {\"id\":$jid,\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$jmod,\"choices\":[{\"index\":0,\"delta\":$delta_json,\"finish_reason\":$finish_json}]}\n\n"
 }
 
-priv fn make_usage_json(prompt_toks: i32, comp_toks: i32, reas_toks: i32) -> str {
+priv fn make_usage_json(prompt_toks: i32, comp_toks: i32, reas_toks: i32, cached: i64) -> str {
     let tot = prompt_toks + comp_toks
-    "{\"prompt_tokens\":$prompt_toks,\"completion_tokens\":$comp_toks,\"total_tokens\":$tot,\"completion_tokens_details\":{\"reasoning_tokens\":$reas_toks}}"
+    "{\"prompt_tokens\":$prompt_toks,\"completion_tokens\":$comp_toks,\"total_tokens\":$tot,\"prompt_tokens_details\":{\"cached_tokens\":$cached},\"completion_tokens_details\":{\"reasoning_tokens\":$reas_toks}}"
 }
 
 pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
-                 dense_fp8: bool, max_ctx: i32) -> u8
+                 dense_fp8: bool, max_ctx: i32, cache_enabled: bool) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, BlCuda }
     fails { std.sys.IoError, LoadError, ParseError }
 {
@@ -530,12 +534,16 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
         fail LoadError { msg: "GPU OOM allocating sampler scratch" }
     }
 
-    // Warmup + capture ALL 5 CUDA Graphs once at startup (M1, M8_VERIFY, DFLASH2, PF512, PF1024)!
+    let previous = empty_prompt()
+    let previous_key = ""
+    let oldest: i64 = 0
+    let pinned: i64 = 0
+    if cache_enabled { enable_prefix_cache(mut st, dfs)? }
+
+    // Capture the joint draft and verification graph and prefill shapes.
     let warm_prompt = render_chat_prompt(tok, [ChatMessage { role: "user", content: "Hi", reasoning_content: "", name: "" }], "0")
     let _ = prefill_with_dflash_sampled(w, st, b1, b_pf, plan, df, dfs, warm_prompt, 0.0, 1.0, 1, d_acc, d_bon)?
-    let g1_ok = capture_decode_graph(w, st, mut b1, plan)
-    let g8_ok = capture_spec_verify_graph(w, st, mut b8, plan)
-    let gdf_ok = capture_dflash_graph(w, df, mut dfs, true, false)
+    let round_ok = capture_round_graph(w, st, mut b8, plan, df, mut dfs)
     let gpf_ok = capture_prefill_graphs(w, st, mut b_pf, b1, plan)
     let _ = BlCuda.sync()
     let g_maj: i32 = 0
@@ -544,7 +552,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
     let total_b: u64 = 0
     let _ = BlCuda.gpu_info(mut g_maj, mut g_min, mut free_b, mut total_b)
     let free_mib = free_b / (1024 * 1024)
-    std.sys.Stdio.write_out("[bloodling] CUDA Graphs captured: M1=$g1_ok M8_VERIFY=$g8_ok DFLASH2=$gdf_ok PREFILL=$gpf_ok (max_ctx=$max_ctx, chunk=$PREFILL_CHUNK, vram_free=${free_mib} MiB)\n")?
+    std.sys.Stdio.write_out("[bloodling] CUDA Graphs captured: prefix_cache=$cache_enabled DFLASH_VERIFY=$round_ok ADAPTIVE=${b8.graph_adaptive != 0} PREFILL=$gpf_ok (max_ctx=$max_ctx, chunk=$PREFILL_CHUNK, vram_free=${free_mib} MiB)\n")?
 
     let addr = std.sys.SocketAddr.parse_ip(host, port) catch {
         _ => fail LoadError { msg: "invalid bind address $host:$port" }
@@ -608,7 +616,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                         creq_err = e.msg
                         ChatReq {
                             model: "Inkling-2-Mini", messages: [], max_tokens: 1,
-                            temperature: 0.0, top_p: 1.0, stream: false, include_usage: false,
+                            temperature: 0.0, top_p: 1.0, stream: false, include_usage: false, cache_key: "",
                             effort_str: "0.9", stop_seqs: [], has_seed: false, seed: 0,
                         }
                     }
@@ -625,7 +633,11 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                 let base_seed: u64 = if creq.has_seed { creq.seed } else { std.sys.Clock.now() ^ req_seq }
 
                 // Render chat prompt & validate context length
-                let prompt = render_chat_prompt(tok, creq.messages, creq.effort_str)
+                let can_reuse = cache_enabled && previous_key == creq.cache_key
+                let rendered = render_cached(tok, creq.messages, creq.effort_str,
+                                             if can_reuse { previous } else { empty_prompt() })
+                let prompt = rendered.ids
+                let boundary = rendered.boundary
                 let prompt_len = prompt.len().to_i32()
                 if prompt_len + 8 >= max_ctx {
                     send_error(client, "400 Bad Request", "Prompt length $prompt_len exceeds max_ctx $max_ctx", "invalid_request_error")
@@ -635,21 +647,39 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                 let avail_gen = max_ctx - prompt_len - 8
                 let max_gen = if creq.max_tokens < avail_gen { creq.max_tokens } else { avail_gen }
 
-                // Reset caches & prefill
                 let t_req0 = BlCuda.timer_ns()
-                reset_kv_state(st)
-                reset_dflash_state(dfs)
-                let anchor_ok = true
-                let anchor = prefill_with_dflash_sampled(
-                    w, st, b1, b_pf, plan, df, dfs, prompt,
+                let cached: i64 = if can_reuse {
+                    cached_prefix(previous.ids, prompt, oldest, pinned)
+                } else { 0 }
+                let from_pin = cached > 0 && cached < oldest
+                let retained: i64 = if pinned <= cached { pinned } else { 0 }
+                // A long final document can evict the stable message
+                // boundary from the recent 512-token rewind window.
+                let save_at: i64 = if cache_enabled && boundary >= cached && boundary != retained &&
+                                     prompt_len.to_i64() - boundary > PREFILL_HALF.to_i64() {
+                    boundary
+                } else { 0 }
+                // Invalidate before writing any full-attention rows. Publish
+                // the new prompt only after the GPU confirms completion.
+                previous = empty_prompt()
+                let prefill_error = ""
+                let anchor = prefill_from_prefix(
+                    w, st, b1, b_pf, plan, df, dfs, prompt, cached, from_pin, save_at,
                     creq.temperature, creq.top_p, base_seed, d_acc, d_bon
                 ) catch {
-                    e => { anchor_ok = false; 0 }
+                    e => { prefill_error = e.msg; 0 }
                 }
-                if !anchor_ok {
-                    send_error(client, "500 Internal Server Error", "GPU prefill failed", "server_error")
+                if prefill_error.len() > 0 {
+                    send_error(client, "500 Internal Server Error", prefill_error, "server_error")
                     std.sys.Net.close_quiet(move client)
                     continue
+                }
+                if cache_enabled {
+                    previous = rendered
+                    previous_key = creq.cache_key
+                    let floor = if from_pin { cached } else { oldest }
+                    oldest = oldest_checkpoint(floor, cached, prompt_len.to_i64())
+                    pinned = if save_at > 0 { save_at } else { retained }
                 }
 
                 let t_first = BlCuda.timer_ns()
@@ -706,40 +736,21 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
 
                 // Main DFlash2 Block-8 Speculative Decode Loop (works for BOTH T=0 greedy AND T>0 top-p!)
                 let step_seed = base_seed
+                let gpu_error = ""
                 while comp_toks < max_gen && !hit_eos && client_alive && (spos + 8) < max_ctx.to_i64() {
-                    let drafts = draft_block_8(w, df, dfs, anchor, spos, gdf_ok, true, false) catch {
-                        _ => break
-                    }
-                    let blk: Vec<i64> = [anchor, drafts[0], drafts[1], drafts[2], drafts[3], drafts[4], drafts[5], drafts[6]]
-
-                    let accepted: i32 = 0
-                    let bonus: i64 = 0
                     // xorshift64 (overflow-free in Blood; GPU applies full splitmix64!)
                     step_seed = step_seed ^ (step_seed >> 12)
                     step_seed = step_seed ^ (step_seed << 25)
                     step_seed = step_seed ^ (step_seed >> 27)
                     if step_seed == 0 { step_seed = 0x9e3779b97f4a7c15 }
 
-                    if creq.temperature <= 0.000001 {
-                        let tnext = spec_verify_block8(w, st, b8, plan, blk, spos, g8_ok) catch {
-                            _ => break
-                        }
-                        while accepted < 7 && tnext[accepted.to_u64()] == drafts[accepted.to_u64()] {
-                            accepted += 1
-                        }
-                        bonus = tnext[accepted.to_u64()]
-                    } else {
-                        let ver_ok = true
-                        spec_verify_block8_sampled(
-                            w, st, b8, plan, blk, dfs.d_drafts, spos, g8_ok,
-                            creq.temperature, creq.top_p, step_seed, d_acc, d_bon,
-                            mut accepted, mut bonus
-                        ) catch {
-                            _ => { ver_ok = false }
-                        }
-                        if !ver_ok { break }
+                    let result = run_round(w, st, b8, plan, df, dfs, anchor, spos,
+                                           creq.temperature, creq.top_p, step_seed) catch {
+                        e => { gpu_error = e.msg; break }
                     }
-
+                    let drafts = result.drafts
+                    let accepted = result.accepted
+                    let bonus = result.bonus
                     let n_commit = accepted + 1
                     total_acc += accepted
                     rounds += 1
@@ -785,13 +796,27 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                     if comp_toks >= max_gen || hit_eos || !client_alive { break }
 
                     // Rollback unused draft slots + commit accepted taps to DFlash2 (no host sync!)
-                    let rb_ok = true
-                    spec_rollback_to(st, spos, n_commit) catch { _ => { rb_ok = false } }
-                    if !rb_ok { break }
-                    if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 { break }
+                    spec_rollback_to(st, n_commit) catch { e => { gpu_error = e.msg; break } }
+                    if commit_dflash_context(df, dfs, b8.d_taps, spos, n_commit) != 0 {
+                        gpu_error = "failed to commit verified context"
+                        break
+                    }
 
                     spos += n_commit.to_i64()
                     anchor = bonus
+                }
+
+                if gpu_error.len() > 0 {
+                    previous = empty_prompt()
+                    if creq.stream {
+                        let msg = std.json.encode(gpu_error)
+                        let _ = send_str(client, "data: {\"error\":{\"type\":\"server_error\",\"message\":$msg}}\n\n")
+                    } else {
+                        send_error(client, "500 Internal Server Error", gpu_error, "server_error")
+                    }
+                    std.sys.Net.close_quiet(move client)
+                    std.sys.Stdio.write_out("[bloodling] #$req_seq GPU error: $gpu_error\n")?
+                    continue
                 }
 
                 // Flush any remaining UTF-8 bytes + non-matching stop holdback tail
@@ -822,7 +847,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                     }
                 }
 
-                let usage_j = make_usage_json(prompt_len, comp_toks, reas_toks)
+                let usage_j = make_usage_json(prompt_len, comp_toks, reas_toks, cached)
                 if creq.stream {
                     if client_alive {
                         let jf = std.json.encode(finish_reason)
@@ -860,7 +885,7 @@ pub fn cmd_serve(model_dir: str, dflash_dir: str, host: str, port: u16,
                 let ttft_ms = (t_first - t_req0).to_f64() / 1000000.0
                 let tps = if dec_ms > 0.01 && comp_toks > 1 { ((comp_toks - 1).to_f64() * 1000.0) / dec_ms } else { 0.0 }
                 let mean_acc = if rounds > 0 { (total_acc + rounds).to_f64() / rounds.to_f64() } else { 1.0 }
-                std.sys.Stdio.write_out("[bloodling] #$req_seq stream=${creq.stream} T=${creq.temperature} p=$prompt_len comp=$comp_toks (reas=$reas_toks) ttft=${ttft_ms}ms dec=${tps}tok/s acc=${mean_acc} finish=$finish_reason\n")?
+                std.sys.Stdio.write_out("[bloodling] #$req_seq stream=${creq.stream} T=${creq.temperature} p=$prompt_len cached=$cached comp=$comp_toks (reas=$reas_toks) ttft=${ttft_ms}ms dec=${tps}tok/s acc=${mean_acc} finish=$finish_reason\n")?
             }
         }
     }

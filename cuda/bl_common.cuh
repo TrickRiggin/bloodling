@@ -45,6 +45,20 @@ constexpr float INV_SQRT_HEAD = 0.08838834764831845f; // 1 / sqrt(128)
 
 extern cudaStream_t g_stream;
 extern int32_t g_spec_record;
+extern cudaGraphConditionalHandle g_draft_width;
+extern int64_t *g_width_out;
+// Only set while recording a prefill graph. The device cursor stores
+// [chunk start, real prompt end], including on padded tail replays.
+extern const int64_t *g_prefill_cursor;
+__device__ __forceinline__ int live_rows(int m, const int64_t *cursor) {
+    if (!cursor) return m;
+    int64_t remaining = cursor[1] - cursor[0];
+    return remaining < m ? static_cast<int>(remaining) : m;
+}
+
+// Read-only pre-convolution scratch, live until the next transformer visit.
+const float *prefill_wo();
+const float *prefill_red();
 
 inline void *as_ptr(uint64_t h) { return reinterpret_cast<void *>(static_cast<uintptr_t>(h)); }
 template <typename T>
@@ -192,6 +206,22 @@ __device__ __forceinline__ uint32_t bf16x2_scale_to_bf16x2(uint32_t b2u, float s
     uint32_t u;
     memcpy(&u, &out, 4);
     return u;
+}
+
+// Read four aligned 8x8 BF16 fragments. Each group of eight lanes
+// supplies the row addresses for one matrix.
+template<bool TRANSPOSE = false>
+__device__ __forceinline__ uint4 ldmatrix_x4(const uint32_t *p) {
+    uint4 r;
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    if constexpr (TRANSPOSE) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(addr) : "memory");
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(addr) : "memory");
+    }
+    return r;
 }
 
 // Blackwell Tensor Core mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32

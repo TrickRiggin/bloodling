@@ -47,6 +47,13 @@ df_linear_mma_kernel(const __nv_bfloat16 *__restrict__ x, int32_t M, int32_t K,
                      const void *__restrict__ w_data, const float *__restrict__ w_scale,
                      int32_t N, __nv_bfloat16 *__restrict__ out_bf16,
                      float *__restrict__ out_f32) {
+    // Grid y covers independent eight-token tiles of a prompt. Keep the
+    // same warp assignment and accumulation order as a single draft block.
+    int first = blockIdx.y * 8;
+    x += (int64_t)first * K;
+    if (out_bf16) out_bf16 += (int64_t)first * N;
+    if (out_f32) out_f32 += (int64_t)first * N;
+    M -= first;
     int r0 = blockIdx.x * 16;
     if (r0 >= N) return;
     int warp = threadIdx.x >> 5; // 0..7
@@ -706,7 +713,40 @@ __global__ void df_swa_attn_kernel(const __nv_bfloat16 *__restrict__ q,
     float rsum = 0.0f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int64_t p = lo + wid; p <= hi; p += 4) {
+    // Pipeline ring reads and dot products. The online softmax still
+    // consumes scores in exactly the same per-warp order. Leave any
+    // partial group and the speculative block to the scalar tail.
+    constexpr int PIPE = 8;
+    int64_t p = lo + wid;
+    for (; p + 4 * (PIPE - 1) < frontier; p += 4 * PIPE) {
+        uint2 keys[PIPE], values[PIPE];
+        float scores[PIPE];
+        #pragma unroll
+        for (int j = 0; j < PIPE; ++j) {
+            int64_t off = ((p + 4 * j) & DF_RING_MASK) * DF_KV_DIM + head_off;
+            keys[j] = __ldg(reinterpret_cast<const uint2 *>(k_ring + off));
+            values[j] = __ldg(reinterpret_cast<const uint2 *>(v_ring + off));
+        }
+        #pragma unroll
+        for (int j = 0; j < PIPE; ++j) {
+            const auto *kb = reinterpret_cast<const __nv_bfloat16 *>(&keys[j]);
+            float dot = qv[0] * __bfloat162float(kb[0]) + qv[1] * __bfloat162float(kb[1])
+                      + qv[2] * __bfloat162float(kb[2]) + qv[3] * __bfloat162float(kb[3]);
+            scores[j] = bl::warp_sum(dot);
+        }
+        #pragma unroll
+        for (int j = 0; j < PIPE; ++j) {
+            const auto *vb = reinterpret_cast<const __nv_bfloat16 *>(&values[j]);
+            float nmax = fmaxf(rmax, scores[j]);
+            float alpha = (rsum > 0.0f) ? expf(rmax - nmax) : 0.0f;
+            float w = expf(scores[j] - nmax);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[i] = fmaf(acc[i], alpha, w * __bfloat162float(vb[i]));
+            rsum = fmaf(rsum, alpha, w);
+            rmax = nmax;
+        }
+    }
+    for (; p <= hi; p += 4) {
         const __nv_bfloat16 *kp;
         const __nv_bfloat16 *vp;
         if (p < frontier) {
@@ -925,7 +965,7 @@ __global__ void df_topk16_stage2_kernel(const float *__restrict__ tile_vals,
     }
 }
 
-// ---- 11. DFlash2 Sequential Markov Candidate Selector (1 CTA, 256 threads = rank 256!) ----
+// ---- 11. DFlash2 Markov selector: one warp per candidate ----
 __global__ void df_select_path_kernel(const float *__restrict__ topk_vals,
                                       const int32_t *__restrict__ topk_ids,
                                       const float *__restrict__ g_proj,
@@ -933,39 +973,65 @@ __global__ void df_select_path_kernel(const float *__restrict__ topk_vals,
                                       const __nv_bfloat16 *__restrict__ succ_cb,
                                       const int64_t *__restrict__ anchor_dev,
                                       int32_t slots, float softcap,
-                                      int64_t *__restrict__ out_drafts) {
-    int r = threadIdx.x; // 0..255
-    if (r >= DF_RANK) return;
-
-    __shared__ int64_t s_pred;
-    if (r == 0) s_pred = anchor_dev[0];
+                                      int64_t *__restrict__ out_drafts, cudaGraphConditionalHandle choice,
+                                      int64_t *__restrict__ width_out) {
+    float inv_confidence = 1.0f;
+    int width = slots + 1;
+    int lane = threadIdx.x & 31;
+    int c = threadIdx.x >> 5;
+    __shared__ int64_t pred;
+    __shared__ float scores[DF_TOPK];
+    if (threadIdx.x == 0) pred = anchor_dev[0];
     __syncthreads();
-
     for (int i = 0; i < slots; ++i) {
-        int64_t pred = s_pred;
-        float pg = __bfloat162float(pred_cb[pred * DF_RANK + r]) * g_proj[i * DF_RANK + r];
-
-        float best_sc = -1e38f;
-        int best_c = 0;
-        for (int c = 0; c < DF_TOPK; ++c) {
-            int32_t cid = topk_ids[i * DF_TOPK + c];
+        int32_t cid = topk_ids[i * DF_TOPK + c];
+        // Each warp reduces the eight original rank groups independently.
+        // Then use the old 256-thread block_sum tree, including zero lanes.
+        float partial[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int r = j * 32 + lane;
+            float pg = __bfloat162float(pred_cb[pred * DF_RANK + r]) * g_proj[i * DF_RANK + r];
             float prod = pg * __bfloat162float(succ_cb[(int64_t)cid * DF_RANK + r]);
-            float dot = bl::block_sum<256>(prod);
-            if (r == 0) {
-                float raw_sc = topk_vals[i * DF_TOPK + c] + dot;
-                float sc = (softcap > 0.0f) ? bl::softcapf(raw_sc, softcap) : raw_sc;
-                if (sc > best_sc) {
-                    best_sc = sc;
-                    best_c = c;
-                }
-            }
+            partial[j] = bl::warp_sum(prod);
         }
-        if (r == 0) {
-            int64_t chosen = (int64_t)topk_ids[i * DF_TOPK + best_c];
-            out_drafts[i] = chosen;
-            s_pred = chosen;
+        float sum = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (lane == j) sum = partial[j];
+        }
+        float dot = bl::warp_sum(sum);
+        if (lane == 0) {
+            float raw = topk_vals[i * DF_TOPK + c] + dot;
+            scores[c] = (softcap > 0.0f) ? bl::softcapf(raw, softcap) : raw;
         }
         __syncthreads();
+        if (threadIdx.x == 0) {
+            float best = -1e38f;
+            int index = 0;
+            #pragma unroll
+            for (int j = 0; j < DF_TOPK; ++j) {
+                if (scores[j] > best) { best = scores[j]; index = j; }
+            }
+            pred = topk_ids[i * DF_TOPK + index];
+            out_drafts[i] = pred;
+            if (width_out && width > slots) {
+                // Approximate the chance that the entire draft prefix
+                // matches using the top-16 conditional scores. Confidence
+                // changes the amount of work only. The target still has
+                // to match every accepted token.
+                float z = 0;
+                #pragma unroll
+                for (int j = 0; j < DF_TOPK; ++j) z += __expf(scores[j] - best);
+                inv_confidence *= z;
+                if (inv_confidence > 3.5f) width = i + 1;
+            }
+        }
+        __syncthreads();
+    }
+    if (width_out && threadIdx.x == 0) {
+        *width_out = width;
+        cudaGraphSetConditional(choice, width - 1);
     }
 }
 
@@ -976,9 +1042,9 @@ extern "C" {
 int32_t bl_df_linear(uint64_t x_bf16, int32_t M, int32_t K,
                      uint64_t w_data, uint64_t w_scale_f32, int32_t N,
                      uint64_t out_bf16, uint64_t out_f32) {
-    if (M <= 0 || M > 8 || K <= 0 || (K % 16) != 0 || N <= 0) return -1;
+    if (M <= 0 || M > bl::MAX_PREFILL_M || K <= 0 || (K % 16) != 0 || N <= 0) return -1;
     if ((K % 128) == 0) {
-        int blocks = (N + 15) / 16;
+        dim3 blocks((N + 15) / 16, (M + 7) / 8);
         if (w_scale_f32 != 0) {
             df_linear_mma_kernel<true><<<blocks, 8 * 32, 0, bl::g_stream>>>(
                 bl::as_t<const __nv_bfloat16>(x_bf16), M, K,
@@ -992,6 +1058,7 @@ int32_t bl_df_linear(uint64_t x_bf16, int32_t M, int32_t K,
         }
         return cudaGetLastError() == cudaSuccess ? 0 : -2;
     }
+    if (M > 8) return -1; // scalar fallback has one 8-row tile
     int blocks = (N + 7) / 8;
     if (w_scale_f32 != 0) {
         df_linear_kernel<true><<<blocks, 256, 0, bl::g_stream>>>(
@@ -1058,7 +1125,7 @@ int32_t bl_df_rmsnorm(uint64_t x_bf16, uint64_t w_bf16, int32_t M, int32_t H, ui
 int32_t bl_df_ctx_kv_write(uint64_t kv_raw_bf16, uint64_t k_norm_w_bf16,
                            int64_t pos0, int32_t n_toks,
                            uint64_t k_ring_bf16, uint64_t v_ring_bf16) {
-    if (n_toks <= 0 || n_toks > 8) return -1;
+    if (n_toks <= 0 || n_toks > bl::MAX_PREFILL_M) return -1;
     dim3 grid(DF_KV_HEADS, n_toks);
     df_ctx_kv_write_kernel<<<grid, 64, 0, bl::g_stream>>>(
         bl::as_t<const __nv_bfloat16>(kv_raw_bf16),
@@ -1168,7 +1235,7 @@ int32_t bl_df_select_path(uint64_t topk_vals_f32, uint64_t topk_ids_i32,
                           uint64_t anchor_i64_dev, int32_t slots, float softcap,
                           uint64_t out_drafts_i64) {
     if (slots <= 0 || slots > 7) return -1;
-    df_select_path_kernel<<<1, DF_RANK, 0, bl::g_stream>>>(
+    df_select_path_kernel<<<1, 32 * DF_TOPK, 0, bl::g_stream>>>(
         bl::as_t<const float>(topk_vals_f32),
         bl::as_t<const int32_t>(topk_ids_i32),
         bl::as_t<const float>(g_proj_f32),
@@ -1176,7 +1243,7 @@ int32_t bl_df_select_path(uint64_t topk_vals_f32, uint64_t topk_ids_i32,
         bl::as_t<const __nv_bfloat16>(succ_cb_bf16),
         bl::as_t<const int64_t>(anchor_i64_dev),
         slots, softcap,
-        bl::as_t<int64_t>(out_drafts_i64));
+        bl::as_t<int64_t>(out_drafts_i64), bl::g_draft_width, bl::g_width_out);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

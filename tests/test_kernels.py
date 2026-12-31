@@ -155,6 +155,19 @@ def load_lib():
     lib.bl_moe_up.restype = i32
     lib.bl_moe_down.argtypes = [u64, i32, u64, u64, u64, u64, u64, i32, u64, u64, u64]
     lib.bl_moe_down.restype = i32
+    if hasattr(lib, "bl_moe"):
+        lib.bl_moe.argtypes = [u64, i32] + [u64] * 8 + [i32] + [u64] * 4
+        lib.bl_moe.restype = i32
+        lib.bl_adaptive_begin.argtypes = [u64]
+        lib.bl_adaptive_begin.restype = u64
+        lib.bl_adaptive_branch.argtypes = [u64, i32]
+        lib.bl_adaptive_branch.restype = i32
+        lib.bl_adaptive_end.argtypes = [u64, i32]
+        lib.bl_adaptive_end.restype = u64
+        lib.bl_graph_launch.argtypes = [u64]
+        lib.bl_graph_launch.restype = i32
+        lib.bl_graph_destroy.argtypes = [u64]
+        lib.bl_graph_destroy.restype = i32
     lib.bl_df_linear.argtypes = [u64, i32, i32, u64, u64, i32, u64, u64]
     lib.bl_df_linear.restype = i32
     lib.bl_df_swiglu_linear.argtypes = [u64, i32, i32, u64, u64, u64, u64, i32, u64]
@@ -968,6 +981,100 @@ def test_mma_contracts(lib, rng):
     for b in [d_wg, d_wgs, d_wu, d_wus, d_x, d_o]: b.free()
 
 
+def test_adaptive_graph(lib):
+    """Choose all eight branches on repeated launches of a single CUDA graph."""
+    def buf(a):
+        return GpuBuf.from_array(lib, a)
+
+    scores = np.zeros((7, 16), dtype=np.float32)
+    d_scores = buf(scores)
+    ids = buf(np.broadcast_to(np.arange(16, dtype=np.int32), scores.shape))
+    g = buf(np.zeros((7, 256), dtype=np.float32))
+    cb = buf(np.zeros((16, 256), dtype=np.uint16))
+    anchor = buf(np.zeros(1, dtype=np.int64))
+    drafts = GpuBuf(lib, 7 * 8)
+    which = GpuBuf(lib, 8)
+    chosen = GpuBuf(lib, 8)
+    cap = lib.bl_adaptive_begin(chosen.ptr)
+    assert cap, "conditional graph capture failed"
+    assert lib.bl_df_select_path(d_scores.ptr, ids.ptr, g.ptr, cb.ptr, cb.ptr,
+                                 anchor.ptr, 7, 30., drafts.ptr) == 0
+    for width in range(1, 9):
+        assert lib.bl_adaptive_branch(cap, width) == 0
+        assert lib.bl_fill_i64(which.ptr, width, 1) == 0
+    graph = lib.bl_adaptive_end(cap, 1)
+    assert graph, "conditional graph instantiation failed"
+    for width in (1, 8, 3, 5, 4, 2, 7, 6, 8, 1):
+        # All proposals are token 0. The first uniform row should stop
+        # verification before that draft is embedded.
+        scores.fill(0)
+        scores[:width - 1, 0] = 25.
+        assert lib.bl_upload_u8(d_scores.ptr, scores.ctypes.data, scores.nbytes) == 0
+        assert lib.bl_graph_launch(graph) == 0
+        assert which.download_i64((1,))[0] == width
+        path = drafts.download_i64((7,))
+        assert chosen.download_i64((1,))[0] == width
+        assert np.all(path == 0), path
+    assert lib.bl_graph_destroy(graph) == 0
+    for b in [d_scores, ids, g, cb, anchor, drafts, which, chosen]:
+        b.free()
+    print("  PASS [all eight GPU verification paths and rejection boundaries]")
+
+
+def test_dflash_context_batches(lib, rng):
+    """Batching must be bit-identical to the original eight-row commits."""
+    def bf(shape):
+        return f32_to_bf16_u16(rng.normal(size=shape).astype(np.float32))
+
+    k, n = H, 2048
+    x = GpuBuf.from_array(lib, bf((1024, k)))
+    w = GpuBuf.from_array(lib, bf((n, k)))
+    norm = GpuBuf.from_array(lib, bf((128,)))
+    for m in (9, 13, 64, 257, 513, 1024):
+        results = []
+        for step in (8, m):
+            kv = GpuBuf(lib, m * n * 2)
+            kr, vr = [GpuBuf.from_array(lib, np.zeros((2048, 1024), dtype=np.uint16))
+                      for _ in range(2)]
+            for i in range(0, m, step):
+                take = min(m - i, step)
+                out = kv.ptr + i * n * 2
+                assert lib.bl_df_linear(x.ptr + i * k * 2, take, k, w.ptr, 0, n, out, 0) == 0
+                assert lib.bl_df_ctx_kv_write(out, norm.ptr, 2045 + i, take, kr.ptr, vr.ptr) == 0
+            results.append([d.download_u16((d.nbytes // 2,)) for d in (kv, kr, vr)])
+            for d in [kv, kr, vr]:
+                d.free()
+        for before, after in zip(*results):
+            np.testing.assert_array_equal(before, after)
+    for d in [x, w, norm]:
+        d.free()
+    print("  PASS [DFlash2 context through 1,024 rows, including a ring wrap]")
+
+
+def check_grouped_moe(lib, m, dx, di, dw, up, down, fmt, conv, initial):
+    """Reusing the expert permutation must preserve all output and state bits."""
+    expected = None
+    for combined in [False, True]:
+        state = GpuBuf.from_array(lib, initial)
+        act = GpuBuf(lib, m * TOP_K * INTER * 2)
+        out = GpuBuf(lib, m * H * 4)
+        if combined:
+            assert lib.bl_moe(dx.ptr, m, di.ptr, dw.ptr, *up, *down, fmt, conv,
+                              state.ptr, act.ptr, out.ptr) == 0
+        else:
+            assert lib.bl_moe_up(dx.ptr, m, di.ptr, *up, fmt, act.ptr) == 0
+            assert lib.bl_moe_down(act.ptr, m, di.ptr, dw.ptr, *down, fmt, conv, state.ptr, out.ptr) == 0
+        raw = [d.download_u16((d.nbytes // 2,)) for d in (act, out, state)]
+        if combined:
+            for a, b in zip(expected, raw):
+                np.testing.assert_array_equal(a, b)
+        else:
+            expected = raw
+        for d in [state, act, out]:
+            d.free()
+    print(f"  PASS [grouped_moe fmt={fmt} m={m} activation, output and FIR state bits]")
+
+
 def test_prefill_contracts(lib, rng):
     print("== Testing Chunked Prefill MMA Contracts (M=30, M=128, M=256 wraparound, 8192 tau boundary!) ==")
     valid_e4m3 = np.array([b for b in range(256) if (b & 0x7F) != 0x7F and 0.01 <= abs(E4M3_LUT[b]) <= 4.0], dtype=np.uint8)
@@ -1075,7 +1182,7 @@ def test_prefill_contracts(lib, rng):
         for b in [d_xr, d_idx, d_wts]: b.free()
     d_rw.free(); d_rb.free()
 
-    # 4. MoE prefill (NVFP4 + MXFP8): M=30 (partial chunk) AND M=128 with NE=12 (~85 tok/expert = 3 chunks/expert!)
+    # 4. Both MoE formats with partial tiles and heavily routed experts.
     NE = 12
     w13_nv = rng.integers(0, 256, size=(NE, 2 * INTER, H // 2), dtype=np.uint8)
     s13_nv = rng.choice(valid_e4m3, size=(NE, 2 * INTER, H // 16))
@@ -1094,7 +1201,7 @@ def test_prefill_contracts(lib, rng):
     d_w2_mx = GpuBuf.from_array(lib, w2_mx); d_s2_mx = GpuBuf.from_array(lib, s2_mx)
     d_cwm = GpuBuf.from_array(lib, cw_m)
 
-    for M in [30, 128]:
+    for M in [30, 128, 1, 4, 8, 256, 257, 1024]:
         xm = f32_to_bf16_u16(rng.normal(0, 0.3, (M, H)).astype(np.float32))
         idx = np.stack([rng.choice(NE, size=TOP_K, replace=False) for _ in range(M)]).astype(np.int32)
         wts = rng.uniform(0.5, 1.5, size=(M, TOP_K)).astype(np.float32)
@@ -1103,6 +1210,12 @@ def test_prefill_contracts(lib, rng):
             w13_d, s13_d, f13_d = (d_w13_nv, d_s13_nv, d_f13_nv.ptr) if fmt == 0 else (d_w13_mx, d_s13_mx, 0)
             w2_d, s2_d, f2_d = (d_w2_nv, d_s2_nv, d_f2_nv.ptr) if fmt == 0 else (d_w2_mx, d_s2_mx, 0)
             dx = GpuBuf.from_array(lib, xm); di = GpuBuf.from_array(lib, idx); dw = GpuBuf.from_array(lib, wts)
+            check_grouped_moe(lib, M, dx, di, dw, (w13_d.ptr, s13_d.ptr, f13_d),
+                              (w2_d.ptr, s2_d.ptr, f2_d), fmt, d_cwm.ptr, st0)
+            if M not in (30, 128):
+                for buf in (dx, di, dw):
+                    buf.free()
+                continue
             ds = GpuBuf.from_array(lib, st0); da = GpuBuf(lib, M * TOP_K * INTER * 2); do = GpuBuf(lib, M * H * 4)
             assert lib.bl_moe_up(dx.ptr, M, di.ptr, w13_d.ptr, s13_d.ptr, f13_d, fmt, da.ptr) == 0
             act_pf = bf16_u16_to_f64(da.download_u16((M, TOP_K, INTER))).astype(np.float32)
@@ -1214,6 +1327,8 @@ def main():
     test_dflash2_kernels(lib, rng)
     test_mma_contracts(lib, rng)
     test_prefill_contracts(lib, rng)
+    test_adaptive_graph(lib)
+    test_dflash_context_batches(lib, rng)
     print("\nALL BLOODLING CUDA KERNELS PASSED FP64 + KERNEL_GATE CONTRACT!")
 
 

@@ -65,20 +65,24 @@ def main():
 
     assert got_greedy is not None, "missing GREEDY_TOKENS output"
     matches = sum(1 for a, b in zip(got_greedy, want_greedy) if a == b)
-    total = min(len(got_greedy), len(want_greedy))
+    total = len(want_greedy)
+    if total != 33 or len(got_greedy) != total:
+        sys.exit(f"Expected 33 greedy tokens. Reference has {total}, engine returned {len(got_greedy)}.")
 
     print("=== GOLDEN PARITY REPORT ===")
     if not USE_SPEC:
         print(f"  Prefill top-1:  got={got_prefill_top1} (logit={got_prefill_logit:.4f}) | want={want_prefill_top1} (logit={want_prefill_logit:.4f})")
     print(f"  Greedy match:   {matches}/{total}")
     print(f"  Spec check:     {spec_mismatch}")
+    if not USE_SPEC and got_prefill_top1 != want_prefill_top1:
+        sys.exit("Prefill top-1 mismatch")
     if matches < total:
         for i, (a, b) in enumerate(zip(got_greedy, want_greedy)):
             if a != b:
                 print(f"  First divergence at step {i}: got={a}, want={b}")
                 break
         sys.exit(1)
-    if spec_mismatch is None or not spec_mismatch.startswith("0/"):
+    if spec_mismatch != ("0/33" if USE_SPEC else "0/8"):
         print(f"  FAIL: speculative parity mismatch ({spec_mismatch})")
         sys.exit(1)
     print(f"GOLDEN PARITY: PASS ({matches}/{total} exact greedy tokens + {spec_mismatch} spec parity mismatches!)")
