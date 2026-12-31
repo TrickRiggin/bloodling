@@ -1,0 +1,217 @@
+namespace lab
+
+// A 192-thread block covers 2,304 elements in three vector reads per lane.
+@derive(Copy)
+priv struct Strip {
+    pub a: (f32, f32, f32, f32),
+    pub b: (f32, f32, f32, f32),
+    pub c: (f32, f32, f32, f32),
+}
+
+@device
+priv fn read_strip(p: u64, off: u64) -> Strip {
+    if p == 0 {
+        let z: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        return Strip { a: z, b: z, c: z }
+    }
+    let q = p + off
+    Strip { a: std.gpu.ld_v4_f32(q), b: std.gpu.ld_v4_f32(q+3072), c: std.gpu.ld_v4_f32(q+6144) }
+}
+
+@device
+priv fn add4(x: (f32, f32, f32, f32), y: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    (x.0 + y.0, x.1 + y.1, x.2 + y.2, x.3 + y.3)
+}
+
+@device
+priv fn write4(p: u64, x: (f32, f32, f32, f32)) {
+    std.gpu.st_v4_f32(p, x.0, x.1, x.2, x.3)
+}
+
+@device
+priv fn write_strip(p: u64, x: Strip) {
+    write4(p, x.a)
+    write4(p+3072, x.b)
+    write4(p+6144, x.c)
+}
+
+@device
+priv fn store4(p: u64, x: (f32, f32, f32, f32)) {
+    let lo = to_bits16(x.0).to_u64() | (to_bits16(x.1).to_u64() << 16)
+    let hi = to_bits16(x.2).to_u64() | (to_bits16(x.3).to_u64() << 16)
+    std.gpu.st_g_u64(p, lo | (hi << 32))
+}
+
+@device
+priv fn store_strip(p: u64, x: Strip) {
+    store4(p, x.a)
+    store4(p+1536, x.b)
+    store4(p+3072, x.c)
+}
+
+@device
+priv fn inner(x: (f32, f32, f32, f32), y: (f32, f32, f32, f32), v: f32) -> f32 {
+    let a = std.gpu.fma_f32(x.3, y.3, v)
+    a = std.gpu.fma_f32(x.2, y.2, a)
+    a = std.gpu.fma_f32(x.1, y.1, a)
+    std.gpu.fma_f32(x.0, y.0, a)
+}
+
+@device
+priv fn pair_sum(v: Strip, x: Strip) -> f32 {
+    warp_total(inner(v.c, x.c, inner(v.b, x.b, inner(v.a, x.a, 0.0))))
+}
+
+// Six warp sums per source, each containing both squared norm and dot.
+@device
+priv fn reduce_strip(p: u32, x: Strip, q: Strip) {
+    let a = pair_sum(x, x)
+    let b = pair_sum(q, x)
+    let t = std.gpu.tid_x()
+    if (t & 31) == 0 {
+        std.gpu.st_s_f32(p + (t >> 5) * 8, a)
+        std.gpu.st_s_f32(p + (t >> 5) * 8 + 4, b)
+    }
+}
+
+@device
+priv fn total6(p: u32) -> f32 {
+    let x: f32 = 0.0
+    for i in 0u32..6u32 { x += std.gpu.ld_s_f32(p + i * 8) }
+    x
+}
+
+@device
+priv fn mix_weight(p: u32) -> (f32, f32) {
+    let inv = inverse_rms(total6(p))
+    (total6(p + 4) * inv * (1.0f32 / 48.0), inv)
+}
+
+@device
+priv fn blend4(x: (f32, f32, f32, f32), v: (f32, f32, f32, f32), s: f32)
+    -> (f32, f32, f32, f32) {
+    (std.gpu.fma_f32(s, v.0, x.0), std.gpu.fma_f32(s, v.1, x.1),
+     std.gpu.fma_f32(s, v.2, x.2), std.gpu.fma_f32(s, v.3, x.3))
+}
+
+@device
+priv fn blend(x: Strip, v: Strip, s: f32) -> Strip {
+    Strip { a: blend4(x.a, v.a, s), b: blend4(x.b, v.b, s), c: blend4(x.c, v.c, s) }
+}
+
+@device
+priv fn post(x: (f32, f32, f32, f32), w: (f32, f32, f32, f32), s: f32)
+    -> (f32, f32, f32, f32) {
+    (x.0*s*w.0, x.1*s*w.1, x.2*s*w.2, x.3*s*w.3)
+}
+
+// Specialize at compile time. Each block keeps its active sources in
+// registers. The current residual is last in the softmax and reduction.
+@device
+priv fn mixture(blocks: std.gpu.Ptr<u64>, n: u32, base: u64, update: u64, partial: u64,
+                queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    let m = std.gpu.bid_x().to_u64()
+    let q = std.gpu.bid_y().to_u64()
+    let t = std.gpu.tid_x()
+    let off = m * 9216 + t.to_u64() * 16
+    let qo = q * 9216 + t.to_u64() * 16
+    let dst = q * rows.to_u64() * 9216 + off
+    let a = read_strip(base, off)
+    let b = read_strip(update, off)
+    let current = Strip { a: add4(a.a,b.a), b: add4(a.b,b.b), c: add4(a.c,b.c) }
+    if q == 0 && partial != 0 { write_strip(partial + off, current) }
+    if q == 0 && tap != 0 && stride > 0 {
+        store_strip(tap + m * stride.to_u64() * 2 + t.to_u64() * 8, current)
+    }
+    let sm = std.gpu.smem_base()
+    let result = current
+    if n > 0 || queries != 0 {
+        let query = read_strip(queries, qo)
+        let v0 = if n > 0 { read_strip(blocks[0], off) } else { current }
+        let v1 = if n > 1 { read_strip(blocks[1], off) } else { current }
+        let v2 = if n > 2 { read_strip(blocks[2], off) } else { current }
+        let v3 = if n > 3 { read_strip(blocks[3], off) } else { current }
+        let v4 = if n > 4 { read_strip(blocks[4], off) } else { current }
+        let v5 = current
+        reduce_strip(sm + 0, v0, query)
+        if n >= 1 { reduce_strip(sm + 48, v1, query) }
+        if n >= 2 { reduce_strip(sm + 96, v2, query) }
+        if n >= 3 { reduce_strip(sm + 144, v3, query) }
+        if n >= 4 { reduce_strip(sm + 192, v4, query) }
+        if n >= 5 { reduce_strip(sm + 240, v5, query) }
+        std.gpu.sync()
+        let w0 = mix_weight(sm)
+        let high = w0.0
+        let w1 = if n >= 1 { mix_weight(sm + 48) } else { (0.0f32, 0.0f32) }
+        if n >= 1 && (w1.0 > high || high != high) { high = w1.0 }
+        let w2 = if n >= 2 { mix_weight(sm + 96) } else { (0.0f32, 0.0f32) }
+        if n >= 2 && (w2.0 > high || high != high) { high = w2.0 }
+        let w3 = if n >= 3 { mix_weight(sm + 144) } else { (0.0f32, 0.0f32) }
+        if n >= 3 && (w3.0 > high || high != high) { high = w3.0 }
+        let w4 = if n >= 4 { mix_weight(sm + 192) } else { (0.0f32, 0.0f32) }
+        if n >= 4 && (w4.0 > high || high != high) { high = w4.0 }
+        let w5 = if n >= 5 { mix_weight(sm + 240) } else { (0.0f32, 0.0f32) }
+        if n >= 5 && (w5.0 > high || high != high) { high = w5.0 }
+        let e0 = route_exp(w0.0 - high)
+        let e1 = if n >= 1 { route_exp(w1.0 - high) } else { 0.0f32 }
+        let e2 = if n >= 2 { route_exp(w2.0 - high) } else { 0.0f32 }
+        let e3 = if n >= 3 { route_exp(w3.0 - high) } else { 0.0f32 }
+        let e4 = if n >= 4 { route_exp(w4.0 - high) } else { 0.0f32 }
+        let e5 = if n >= 5 { route_exp(w5.0 - high) } else { 0.0f32 }
+        let scale = 1.0f32 / (e0 + e1 + e2 + e3 + e4 + e5)
+        result = blend(read_strip(0, 0), v0, (e0 * scale) * w0.1)
+        if n >= 1 { result = blend(result, v1, (e1 * scale) * w1.1) }
+        if n >= 2 { result = blend(result, v2, (e2 * scale) * w2.1) }
+        if n >= 3 { result = blend(result, v3, (e3 * scale) * w3.1) }
+        if n >= 4 { result = blend(result, v4, (e4 * scale) * w4.1) }
+        if n >= 5 { result = blend(result, v5, (e5 * scale) * w5.1) }
+    }
+    if z != 0 { write_strip(z + dst, result) }
+    if y == 0 { return }
+    let sq = pair_sum(result, result)
+    if (t & 31) == 0 { std.gpu.st_s_f32(sm + 288 + (t >> 5) * 8, sq) }
+    std.gpu.sync()
+    let inv = inverse_rms(total6(sm + 288))
+    let w = read_strip(norm, qo)
+    let out = Strip { a: post(result.a, w.a, inv), b: post(result.b, w.b, inv), c: post(result.c, w.c, inv) }
+    store_strip(y + dst / 2, out)
+    if (n > 0 || queries != 0) && q == 0 && tap != 0 && stride < 0 {
+        store_strip(tap + m * (-stride).to_u64() * 2 + t.to_u64() * 8, out)
+    }
+}
+
+@kernel("blood_mix0", max_threads: 192)
+pub fn mix0(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 0, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}
+
+@kernel("blood_mix1", max_threads: 192)
+pub fn mix1(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 1, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}
+
+@kernel("blood_mix2", max_threads: 192)
+pub fn mix2(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 2, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}
+
+@kernel("blood_mix3", max_threads: 192)
+pub fn mix3(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 3, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}
+
+@kernel("blood_mix4", max_threads: 192)
+pub fn mix4(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 4, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}
+
+@kernel("blood_mix5", max_threads: 192)
+pub fn mix5(blocks: std.gpu.Ptr<u64>, base: u64, update: u64, partial: u64,
+            queries: u64, norm: u64, y: u64, z: u64, tap: u64, stride: i64, rows: u32) {
+    mixture(blocks, 5, base, update, partial, queries, norm, y, z, tap, stride, rows)
+}

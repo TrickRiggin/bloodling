@@ -1,0 +1,283 @@
+namespace lab
+
+// Match the reference's SplitMix64 sequence and use its high 24 bits.
+// The seed, proposed row, and vocabulary index determine each draw.
+@device
+priv fn draw(seed: u64) -> f32 {
+    let x = seed.wrapping_add(0x9e3779b97f4a7c15u64)
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111ebu64)
+    ((x ^ (x >> 31)) >> 40).to_u32().to_f32() * 0.000000059604644775390625
+}
+
+@device
+pub fn gumbel(x: f32) -> f32 {
+    let u = if x < 1.0e-7 { 1.0e-7f32 } else if x > 1.0f32-1.0e-7 { 1.0f32-1.0e-7 } else { x }
+    -positive_log(-positive_log(u))
+}
+
+@device
+priv fn sample_total(sm: u32, x: f32) -> f32 {
+    let t = std.gpu.tid_x()
+    let p = sm+t*4
+    std.gpu.st_s_f32(p,x)
+    std.gpu.sync()
+    let n = 128u32
+    while n >= 32 {
+        if t < n { std.gpu.st_s_f32(p,std.gpu.ld_s_f32(p)+std.gpu.ld_s_f32(p+n*4)) }
+        std.gpu.sync()
+        n >>= 1
+    }
+    if t < 32 {
+        let sum = warp_total(std.gpu.ld_s_f32(p))
+        if t == 0 { std.gpu.st_s_f32(sm,sum) }
+    }
+    std.gpu.sync()
+    let mass = std.gpu.ld_s_f32(sm)
+    std.gpu.sync()
+    mass
+}
+
+// On equal logits the lowest ID wins.
+@device
+priv fn sample_peak(sm: u32, x: f32, id: u32) -> (f32,u32) {
+    let t = std.gpu.tid_x()
+    let p = sm+t*4
+    std.gpu.st_s_f32(p,x)
+    std.gpu.st_s_u32(p+1024,id)
+    std.gpu.sync()
+    let n = 128u32
+    while n > 0 {
+        if t < n {
+            let a = std.gpu.ld_s_f32(p)
+            let b = std.gpu.ld_s_f32(p+n*4)
+            let i = std.gpu.ld_s_u32(p+1024)
+            let j = std.gpu.ld_s_u32(p+1024+n*4)
+            if b > a || (b == a && j < i) {
+                std.gpu.st_s_f32(p,b)
+                std.gpu.st_s_u32(p+1024,j)
+            }
+        }
+        std.gpu.sync()
+        n >>= 1
+    }
+    let v = std.gpu.ld_s_f32(sm)
+    let k = std.gpu.ld_s_u32(sm+1024)
+    std.gpu.sync()
+    (v,k)
+}
+
+// Fill an ordered 32-value cache per lane. Always sum by ascending token
+// within each lane, even if its cache overflows. Independent loads give
+// this single-block reduction enough memory requests in flight.
+@device
+priv fn include_logit(v: f32, col: u32, mx: f32, inv: f32, cut: bool, lo: f32,
+                      first: bool, mid: f32, state: (f32,u32,bool)) -> (f32,u32,bool) {
+    let sum = state.0
+    let count = state.1
+    if first || v >= mid { sum += weight((v-mx)*inv) }
+    if cut && v >= lo {
+        if count < 32 { std.gpu.st_s_f32(col+count*1024,v) }
+        count += 1
+    }
+    (sum,count,state.2 && v == mx)
+}
+
+@device
+priv fn scan_logits(scores: std.gpu.Ptr<f32>, base: u64, vocab: u32, col: u32,
+                    mx: f32, inv: f32, cut: bool, lo: f32, first: bool, mid: f32)
+                    -> (f32,u32,bool) {
+    let i = std.gpu.tid_x()
+    let z = (0.0f32,0u32,true)
+    while i+3840 < vocab {
+        let p = base+i.to_u64()
+        let v0 = scores[p+0]
+        let v1 = scores[p+256]
+        let v2 = scores[p+512]
+        let v3 = scores[p+768]
+        let v4 = scores[p+1024]
+        let v5 = scores[p+1280]
+        let v6 = scores[p+1536]
+        let v7 = scores[p+1792]
+        let v8 = scores[p+2048]
+        let v9 = scores[p+2304]
+        let v10 = scores[p+2560]
+        let v11 = scores[p+2816]
+        let v12 = scores[p+3072]
+        let v13 = scores[p+3328]
+        let v14 = scores[p+3584]
+        let v15 = scores[p+3840]
+        z = include_logit(v0,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v1,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v2,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v3,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v4,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v5,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v6,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v7,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v8,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v9,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v10,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v11,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v12,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v13,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v14,col,mx,inv,cut,lo,first,mid,z)
+        z = include_logit(v15,col,mx,inv,cut,lo,first,mid,z)
+        i += 4096
+    }
+    while i < vocab {
+        z = include_logit(scores[base+i.to_u64()],col,mx,inv,cut,lo,first,mid,z)
+        i += 256
+    }
+    z
+}
+
+// Keep up to 32 likely logits per lane. Overflow always falls back
+// to the complete row. All reductions use CUDA's 256-lane tree order.
+@device
+priv fn nucleus(scores: std.gpu.Ptr<f32>, base: u64, vocab: u32, sm: u32, mx: f32,
+                temp: f32, inv: f32, top: f32) -> (f32,f32) {
+    let t = std.gpu.tid_x()
+    let col = sm+2048+t*4
+    let cut = top < 0.9999
+    let lo = std.gpu.fma_f32(-20.0,temp,mx)
+    let hi = mx
+    let initial = scan_logits(scores,base,vocab,col,mx,inv,cut,lo,true,lo)
+    let count = initial.1
+    let same = initial.2
+    let all = sample_total(sm,initial.0)
+    if !cut { return (-1.0e38,all) }
+    if sample_total(sm,if same { 0.0f32 } else { 1.0f32 }) == 0.0 { return (-1.0e38,all) }
+    let z = 0.0f32
+    for it in 0u32..19u32 {
+        let mid = if it == 18 { lo } else { 0.5f32*(lo+hi) }
+        let partial = 0.0f32
+        if count <= 32 {
+            let j = 0u32
+            while j < count {
+                let v = std.gpu.ld_s_f32(col+1024*j)
+                if v >= mid { partial += weight((v-mx)*inv) }
+                j += 1
+            }
+        } else {
+            let next = scan_logits(scores,base,vocab,col,mx,inv,true,lo,false,mid)
+            partial = next.0
+            count = next.1
+        }
+        z = sample_total(sm,partial)
+        if it < 18 {
+            if z/all > top { lo = mid } else { hi = mid }
+        }
+    }
+    (lo,z)
+}
+
+// Scratch contains eight row flags, eight maxima, eight cutoffs, eight
+// fallback IDs, then 256 (score, ID) pairs per row. Reuse the pairs for
+// the residual draw after the cutoff kernel consumes the maxima.
+@kernel("blood_sample_max", max_threads: 256)
+pub fn sample_max(scores: std.gpu.Ptr<f32>, vocab: u32, live: u64, pairs: u64) {
+    if live != 0 && (std.gpu.bid_x() >> 8).to_u64() >= std.gpu.ld_g_u64(live) { return }
+    stripe_max(scores,vocab,pairs)
+}
+
+@kernel("blood_sample_rows", max_threads: 256)
+pub fn sample_rows(scores: std.gpu.Ptr<f32>, rows: u32, vocab: u32, drafts: u64,
+                   temperature: f32, top: f32, seed: u64, live: u64, result: std.gpu.Ptr<i32>, pairs: u64) {
+    let t = std.gpu.tid_x()
+    let m = std.gpu.bid_x().to_u64()
+    if live != 0 && m >= std.gpu.ld_g_u64(live) {
+        if t == 0 { result[m] = -2 }
+        return
+    }
+    let sm = std.gpu.smem_base()
+    let base = m*vocab.to_u64()
+    let pair = pairs+(m*256+t.to_u64())*8
+    let peak = sample_peak(sm,std.gpu.ld_g_f32(pair),std.gpu.ld_g_u32(pair+4))
+    let mx = peak.0
+    let proposal = m+1 < rows.to_u64() && drafts != 0
+    let id = if proposal { std.gpu.ld_g_u64(drafts+m*8) } else { 0xffffffffffffffffu64 }
+    if temperature <= 0.000001 {
+        if t == 0 { result[m] = if id == peak.1.to_u64() { -1i32 } else { peak.1.to_i32() } }
+        return
+    }
+    let inv = 1.0f32/temperature
+    let limit = if top < 1.0e-5 { 1.0e-5f32 } else if top > 1.0 { 1.0f32 } else { top }
+    let mass = nucleus(scores,base,vocab,sm,mx,temperature,inv,limit)
+    if proposal && id < vocab.to_u64() {
+        let v = scores[base+id]
+        let p = if v >= mass.0 && mass.1 > 0.0 { weight((v-mx)*inv)/mass.1 } else { 0.0f32 }
+        if draw(seed ^ (m+1).wrapping_mul(0x9e3779b97f4a7c15u64)) < p {
+            if t == 0 { result[m] = -1 }
+            return
+        }
+    }
+    if t == 0 {
+        result[m] = -3
+        result[m+8] = mx.to_bits().to_i32()
+        result[m+16] = mass.0.to_bits().to_i32()
+        result[m+24] = peak.1.to_i32()
+    }
+}
+
+// The original stride-halving max tree visits lanes in bit-reversed
+// order on ties. Pack this rank over the token's in-lane position.
+// The draw and the final merge can then use the same lexicographic
+// reduction as argmax, without changing any seeded choices.
+@device
+priv fn lane_order(lane: u32) -> u32 {
+    let i = ((lane & 85) << 1) | ((lane >> 1) & 85)
+    i = ((i & 51) << 2) | ((i >> 2) & 51)
+    ((i & 15) << 4) | (i >> 4)
+}
+
+@kernel("blood_sample_draw", max_threads: 256)
+pub fn sample_draw(scores: std.gpu.Ptr<f32>, rows: u32, vocab: u32, drafts: u64, temperature: f32,
+                   seed: u64, result: std.gpu.Ptr<i32>, pairs: u64) {
+    let b = std.gpu.bid_x()
+    let m = (b >> 8).to_u64()
+    if result[m] != -3 { return }
+    let t = std.gpu.tid_x()
+    let base = m*vocab.to_u64()
+    let mx = std.f32.from_bits(result[m+8].to_u32())
+    let threshold = std.f32.from_bits(result[m+16].to_u32())
+    let inv = 1.0f32/temperature
+    let id = if m+1 < rows.to_u64() && drafts != 0 { std.gpu.ld_g_u64(drafts+m*8) } else { 0xffffffffffffffffu64 }
+    let salt = seed ^ (m+17).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let best = -1.0e38f32
+    let index = 0xffffffffu32
+    let i = ((b & 255) << 8)+t
+    while i < vocab {
+        let v = scores[base+i.to_u64()]
+        if i.to_u64() != id && v >= threshold {
+            let u = draw(salt ^ i.to_u64().wrapping_mul(0x94d049bb133111ebu64))
+            let score = std.gpu.fma_f32(v-mx,inv,gumbel(u))
+            if score > best {
+                best = score
+                index = (lane_order(t) << 24) | (i >> 8)
+            }
+        }
+        i += 65536
+    }
+    finish(best,index,pairs+b.to_u64()*8,false)
+}
+
+@kernel("blood_sample_merge", max_threads: 256)
+pub fn sample_merge(result: std.gpu.Ptr<i32>, pairs: u64) {
+    let m = std.gpu.bid_x().to_u64()
+    if result[m] != -3 { return }
+    let pair = pairs+(m*256+std.gpu.tid_x().to_u64())*8
+    let pick = sample_peak(std.gpu.smem_base(),std.gpu.ld_g_f32(pair),std.gpu.ld_g_u32(pair+4))
+    if std.gpu.tid_x() == 0 {
+        let id = (pick.1 << 8) | lane_order(pick.1 >> 24)
+        result[m] = if pick.1 == 0xffffffffu32 { result[m+24] } else { id.to_i32() }
+    }
+}
+
+@kernel("blood_sample_finish", max_threads: 1)
+pub fn sample_finish(result: std.gpu.Ptr<i32>, rows: u32, accepted: std.gpu.Ptr<i32>, bonus: std.gpu.Ptr<i64>) {
+    let m = 0u64
+    while m+1 < rows.to_u64() && result[m] == -1 { m += 1 }
+    accepted[0] = m.to_i32()
+    bonus[0] = result[m].to_i64()
+}

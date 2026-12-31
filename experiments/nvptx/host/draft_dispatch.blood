@@ -1,0 +1,77 @@
+namespace lab
+
+pub fn ng_df_linear(g: Native, x: u64, m: i32, k: i32, w: u64, sc: u64, n: i32, y: u64, z: u64)
+                    -> i32 fails { std.gpu.Error } {
+    if sc == 0 {
+        if k != 2304 || n != 256 || m > 8 || y != 0 || z == 0 { return -1 }
+        draft_hidden.launch(x, m.to_u32(), w, at<f32>(z), cfg(g, 16, 1, 256, 4096))?
+        return 0
+    }
+    if k % 128 != 0 { return -1 }
+    draft_linear.launch(x, m.to_u32(), k.to_u32(), w, at<f32>(sc), n.to_u32(), y, z,
+                        cfg(g, (n.to_u32()+15)/16, (m.to_u32()+7)/8, 256, 4096))?
+    0
+}
+pub fn ng_df_swiglu_linear(g: Native, x: u64, m: i32, k: i32, w: u64, sc: u64, v: u64, sv: u64, n: i32, out: u64)
+                           -> i32 fails { std.gpu.Error } {
+    if sc == 0 || sv == 0 || k != 2304 || m > 8 { return -1 }
+    draft_gate.launch(x, m.to_u32(), k.to_u32(), w, at<f32>(sc), v, at<f32>(sv), n.to_u32(),
+                      at<u16>(out), cfg(g, (n.to_u32()+15)/16, 1, 192, 6144))?
+    0
+}
+pub fn ng_df_rmsnorm(g: Native, x: u64, norm: u64, m: i32, width: i32, y: u64) -> i32 fails { std.gpu.Error } {
+    draft_norm.launch(at<u16>(x), at<u16>(norm), width.to_u32(), at<u16>(y), cfg(g, m.to_u32(), 1, 256, 32))?
+    0
+}
+pub fn ng_df_ctx_kv_write(g: Native, x: u64, norm: u64, pos: i64, n: i32, k: u64, v: u64)
+                          -> i32 fails { std.gpu.Error } {
+    draft_context.launch(at<u16>(x), at<u16>(norm), pos.to_u64(), at<u16>(k), at<u16>(v), cfg(g, 8, n.to_u32(), 64, 8))?
+    0
+}
+pub fn ng_df_embed_block(g: Native, e: u64, en: u64, apply: i32, anchor: u64, mask: i64, nw: u64,
+                         n: i32, x: u64, y: u64) -> i32 fails { std.gpu.Error } {
+    draft_embed.launch(at<u16>(e), at<f32>(en), apply.to_u32(), at<u64>(anchor), mask.to_u64(), at<u16>(nw),
+                       at<u16>(x), at<u16>(y), cfg(g, n.to_u32(), 1, 256, 64))?
+    0
+}
+pub fn ng_df_conv_prepare(g: Native, x: u64, p: u64, base: u64, n: i32, y: u64) -> i32 fails { std.gpu.Error } {
+    draft_prepare.launch(at<u16>(x), at<u16>(p), at<u16>(base), at<u16>(y), cfg(g, 9, n.to_u32(), 256, 0))?
+    0
+}
+pub fn ng_df_conv_finish_add_rmsnorm(g: Native, x: u64, p: u64, base: u64, res: u64, norm: u64, n: i32,
+                                    first: i32, y: u64) -> i32 fails { std.gpu.Error } {
+    draft_finish.launch(at<u16>(x), at<u16>(p), at<u16>(base), at<u16>(res), at<u16>(norm), first.to_u32(),
+                        at<u16>(y), cfg(g, n.to_u32(), 1, 256, 32))?
+    0
+}
+pub fn ng_df_qk_norm_rope(g: Native, x: u64, qn: u64, kn: u64, pos: u64, n: i32, q: u64, k: u64, v: u64)
+                          -> i32 fails { std.gpu.Error } {
+    draft_rope.launch(at<u16>(x), at<u16>(qn), at<u16>(kn), at<u64>(pos), at<u16>(q), at<u16>(k),
+                      at<u16>(v), cfg(g, 40, n.to_u32(), 64, 8))?
+    0
+}
+pub fn ng_df_swa_attn(g: Native, q: u64, k: u64, v: u64, pk: u64, pv: u64, pos: u64, n: i32,
+                      causal: i32, y: u64) -> i32 fails { std.gpu.Error } {
+    window.launch(at<u64>(q), at<u64>(k), at<u64>(v), at<u64>(pk), at<u64>(pv), at<u64>(pos),
+                  n.to_u32(), causal.to_u32(), at<u16>(y), cfg(g, 32*n.to_u32(), 1, 128, 2080))?
+    0
+}
+pub fn ng_head_raw(g: Native, x: u64, m: i32, w: u64, sc: u64, n: i32, out: u64) -> i32 fails { std.gpu.Error } {
+    if sc == 0 { return -1 }
+    raw.launch(x, m.to_u32(), w, at<f32>(sc), n.to_u32(), at<f32>(out), cfg(g, (n.to_u32()+15)/16, 1, 192, 3072))?
+    0
+}
+pub fn ng_df_topk16(g: Native, x: u64, m: i32, n: i32, out: u64, id: u64) -> i32 fails { std.gpu.Error } {
+    if n < 16 || n > 262144 || m > 8 { return -1 }
+    let values = at<f32>(g.scratch)
+    let ids = at<u32>(g.scratch + 8*2048*4)
+    draft_best.launch(at<f32>(x), n.to_u32(), values, ids, cfg(g, 128, m.to_u32(), 256, 64))?
+    draft_merge.launch(values, ids, at<f32>(out), at<u32>(id), cfg(g, 1, m.to_u32(), 256, 64))?
+    0
+}
+pub fn ng_df_select_path(g: Native, values: u64, ids: u64, p: u64, prev: u64, next: u64,
+                         anchor: u64, n: i32, cap: f32, dst: u64) -> i32 fails { std.gpu.Error } {
+    draft_path.launch(at<f32>(values), at<u32>(ids), at<f32>(p), at<u16>(prev), at<u16>(next),
+                      at<u64>(anchor), n.to_u32(), cap, at<u64>(dst), g.width, cfg(g, 1, 1, 512, 68))?
+    0
+}

@@ -1,0 +1,170 @@
+namespace lab
+
+// Reduce up to eight scores per lane, then one candidate per warp.
+// For this vocabulary 128 tiles give at most 7 initial scores per lane.
+// The second pass visits exactly 128 * 16 candidates per row.
+@device
+priv fn better(a: f32, i: u32, b: f32, j: u32) -> bool {
+    a > b || (a == b && i < j)
+}
+
+@device
+priv fn winner(value: f32, index: u32) -> (f32, u32) {
+    let v = value
+    let id = index
+    let lane = std.gpu.tid_x() & 31
+    let w = std.gpu.tid_x() >> 5
+    let d = 16u32
+    while d != 0 {
+        let a = std.gpu.shfl_xor_f32(v, d)
+        let i = std.gpu.shfl_xor_u32(id, d)
+        if better(a, i, v, id) { v = a; id = i }
+        d = d >> 1
+    }
+    let sm = std.gpu.smem_base()
+    if lane == 0 {
+        std.gpu.st_s_f32(sm + w * 4, v)
+        std.gpu.st_s_u32(sm + 32 + w * 4, id)
+    }
+    std.gpu.sync()
+    let p = sm + (lane & 7) * 4
+    v = std.gpu.ld_s_f32(p)
+    id = std.gpu.ld_s_u32(p + 32)
+    std.gpu.sync()
+    d = 4
+    while d != 0 {
+        let a = std.gpu.shfl_xor_f32(v, d)
+        let i = std.gpu.shfl_xor_u32(id, d)
+        if better(a, i, v, id) { v = a; id = i }
+        d = d >> 1
+    }
+    (v, id)
+}
+
+@device
+priv fn candidates(scores: std.gpu.Ptr<f32>, ids: std.gpu.Ptr<u32>, width: u32,
+                   values: std.gpu.Ptr<f32>, indices: std.gpu.Ptr<u32>, first: bool) {
+    let m = std.gpu.bid_y().to_u64()
+    let tile = std.gpu.bid_x()
+    let count = if first { (width + 127) >> 7 } else { 2048u32 }
+    let limit = if (tile + 1) * count < width { (tile + 1)*count } else { width }
+    let t = std.gpu.tid_x()
+    let src = m * width.to_u64()
+    let dst = (m * (if first { 128u64 } else { 1u64 }) + tile.to_u64()) * 16
+    let empty = 0x7fffffffu32
+    let p0 = tile * count + t + 0
+    let v0 = if p0 < limit { scores[src + p0.to_u64()] } else { -1.0e38f32 }
+    let i0 = if p0 >= limit { empty } else if first { p0 } else { ids[src + p0.to_u64()] }
+    let p1 = tile * count + t + 256
+    let v1 = if p1 < limit { scores[src + p1.to_u64()] } else { -1.0e38f32 }
+    let i1 = if p1 >= limit { empty } else if first { p1 } else { ids[src + p1.to_u64()] }
+    let p2 = tile * count + t + 512
+    let v2 = if p2 < limit { scores[src + p2.to_u64()] } else { -1.0e38f32 }
+    let i2 = if p2 >= limit { empty } else if first { p2 } else { ids[src + p2.to_u64()] }
+    let p3 = tile * count + t + 768
+    let v3 = if p3 < limit { scores[src + p3.to_u64()] } else { -1.0e38f32 }
+    let i3 = if p3 >= limit { empty } else if first { p3 } else { ids[src + p3.to_u64()] }
+    let p4 = tile * count + t + 1024
+    let v4 = if p4 < limit { scores[src + p4.to_u64()] } else { -1.0e38f32 }
+    let i4 = if p4 >= limit { empty } else if first { p4 } else { ids[src + p4.to_u64()] }
+    let p5 = tile * count + t + 1280
+    let v5 = if p5 < limit { scores[src + p5.to_u64()] } else { -1.0e38f32 }
+    let i5 = if p5 >= limit { empty } else if first { p5 } else { ids[src + p5.to_u64()] }
+    let p6 = tile * count + t + 1536
+    let v6 = if p6 < limit { scores[src + p6.to_u64()] } else { -1.0e38f32 }
+    let i6 = if p6 >= limit { empty } else if first { p6 } else { ids[src + p6.to_u64()] }
+    let p7 = tile * count + t + 1792
+    let v7 = if p7 < limit { scores[src + p7.to_u64()] } else { -1.0e38f32 }
+    let i7 = if p7 >= limit { empty } else if first { p7 } else { ids[src + p7.to_u64()] }
+    for k in 0u64..16u64 {
+        let v = -1.0e38f32
+        let id = empty
+        if better(v0, i0, v, id) { v = v0; id = i0 }
+        if better(v1, i1, v, id) { v = v1; id = i1 }
+        if better(v2, i2, v, id) { v = v2; id = i2 }
+        if better(v3, i3, v, id) { v = v3; id = i3 }
+        if better(v4, i4, v, id) { v = v4; id = i4 }
+        if better(v5, i5, v, id) { v = v5; id = i5 }
+        if better(v6, i6, v, id) { v = v6; id = i6 }
+        if better(v7, i7, v, id) { v = v7; id = i7 }
+        let picked = winner(v, id)
+        if t == 0 {
+            values[dst + k] = picked.0
+            indices[dst + k] = picked.1
+        }
+        if i0 == picked.1 { i0 = empty; v0 = -1.0e38 }
+        if i1 == picked.1 { i1 = empty; v1 = -1.0e38 }
+        if i2 == picked.1 { i2 = empty; v2 = -1.0e38 }
+        if i3 == picked.1 { i3 = empty; v3 = -1.0e38 }
+        if i4 == picked.1 { i4 = empty; v4 = -1.0e38 }
+        if i5 == picked.1 { i5 = empty; v5 = -1.0e38 }
+        if i6 == picked.1 { i6 = empty; v6 = -1.0e38 }
+        if i7 == picked.1 { i7 = empty; v7 = -1.0e38 }
+    }
+}
+
+@kernel("blood_df_best", max_threads: 256)
+pub fn draft_best(src: std.gpu.Ptr<f32>, width: u32, values: std.gpu.Ptr<f32>, ids: std.gpu.Ptr<u32>) {
+    candidates(src, ids, width, values, ids, true)
+}
+@kernel("blood_df_merge", max_threads: 256)
+pub fn draft_merge(src: std.gpu.Ptr<f32>, ids: std.gpu.Ptr<u32>, out: std.gpu.Ptr<f32>, dst: std.gpu.Ptr<u32>) {
+    candidates(src, ids, 2048, out, dst, false)
+}
+
+// One warp per candidate. The predictor of the current token is the
+// previous winner, so the seven steps run in order in a single block.
+@kernel("blood_df_path", max_threads: 512)
+pub fn draft_path(values: std.gpu.Ptr<f32>, ids: std.gpu.Ptr<u32>, proj: std.gpu.Ptr<f32>,
+                  prev: std.gpu.Ptr<u16>, next: std.gpu.Ptr<u16>, anchor: std.gpu.Ptr<u64>,
+                  count: u32, cap: f32, draft: std.gpu.Ptr<u64>, width: u64) {
+    let t = std.gpu.tid_x()
+    let lane = (t & 31).to_u64()
+    let warp = t >> 5
+    let sm = std.gpu.smem_base()
+    if t == 0 { std.gpu.st_s_u32(sm + 64, anchor[0].to_u32()) }
+    std.gpu.sync()
+    let confidence: f32 = 1.0
+    let length = count+1
+    let i = 0u64
+    while i < count.to_u64() {
+        let before = std.gpu.ld_s_u32(sm + 64).to_u64()
+        let token = ids[i * 16 + warp.to_u64()].to_u64()
+        let value: f32 = 0.0
+        for j in 0u64..8u64 {
+            let k = j*32 + lane
+            let a = expand16(prev[before*256+k]) * proj[i*256+k]
+            let sum = warp_total(a * expand16(next[token*256+k]))
+            if lane == j { value = sum }
+        }
+        let dot = warp_total(value)
+        if lane == 0 {
+            let v = values[i*16 + warp.to_u64()] + dot
+            std.gpu.st_s_f32(sm + warp*4, if cap > 0.0 { limited(v, cap) } else { v })
+        }
+        std.gpu.sync()
+        if t == 0 {
+            let high = -1.0e38f32
+            let best = 0u32
+            for j in 0u32..16u32 {
+                let v = std.gpu.ld_s_f32(sm + j*4)
+                if v > high { high = v; best = j }
+            }
+            let id = ids[i*16 + best.to_u64()]
+            std.gpu.st_s_u32(sm + 64, id)
+            draft[i] = id.to_u64()
+            if width != 0 && length > count {
+                let z = 0.0f32
+                for j in 0u32..16u32 {
+                    let d = std.gpu.ld_s_f32(sm + j*4) - high
+                    z += std.gpu.ex2_f32(d * std.f32.from_bits(0x3fb8aa3bu32))
+                }
+                confidence *= z
+                if confidence > 3.5 { length = i.to_u32() + 1 }
+            }
+        }
+        std.gpu.sync()
+        i += 1
+    }
+    if t == 0 && width != 0 { std.gpu.st_g_u64(width, length.to_u64()) }
+}

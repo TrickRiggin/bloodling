@@ -1,0 +1,75 @@
+namespace lab
+
+pub fn record_spec(g: Native, w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
+                   df: DFlashWeights, dfs: DFlashState, adaptive: bool)
+                   -> Vec<u64> fails { std.gpu.Error, LoadError } {
+    let spec = Native { device: g.device, stream: g.stream, scratch: g.scratch,
+                        record: 1, cursor: 0, width: if adaptive { b.d_next_tokens + 64 } else { 0 } }
+    let graphs: Vec<u64> = []
+    seed.launch(at<i64>(b.d_tokens), at<i64>(b.d_pos), 1, 0, cfg(g,1,1,1,0))?
+    if launch_dflash_draft(spec, w, df, dfs, true, false)? != 0 ||
+       launch_forward_48(spec, w, st, b, plan)? != 0 {
+        fail LoadError { msg: "draft warmup failed" }
+    }
+    g.device.stream_sync(g.stream)?
+    reset_kv_state(st)?
+    g.device.graph_begin(g.stream)?
+    if launch_dflash_draft(spec, w, df, dfs, true, false)? != 0 {
+        fail LoadError { msg: "draft graph failed" }
+    }
+    if !adaptive && launch_forward_48(spec, w, st, b, plan)? != 0 {
+        fail LoadError { msg: "combined verification failed" }
+    }
+    graphs.push(g.device.graph_end(g.stream)?)
+    for i in 1u64..9u64 {
+        if adaptive || i == 8 {
+            g.device.graph_begin(g.stream)?
+            if launch_forward_rows(spec, w, st, b, plan, i.to_i32())? != 0 {
+                fail LoadError { msg: "target graph width $i failed" }
+            }
+            graphs.push(g.device.graph_end(g.stream)?)
+        } else { graphs.push(0) }
+    }
+    graphs
+}
+
+pub fn verify_round(g: Native, graphs: Vec<u64>, b: WorkBufs, input: i64, pos: i64, adaptive: bool)
+                    -> Vec<i64> fails { std.gpu.Error, LoadError } {
+    seed.launch(at<i64>(b.d_tokens), at<i64>(b.d_pos), input, pos, cfg(g,1,1,1,0))?
+    g.device.graph_launch(graphs[0], g.stream)?
+    let width = 8u64
+    if adaptive {
+        let result: Vec<i64> = [0]
+        g.device.copy_d2h<i64>(mut result, view<i64>(b.d_next_tokens + 64, 1), g.stream)?
+        if result[0] < 1 || result[0] > 8 { fail LoadError { msg: "invalid draft width" } }
+        width = result[0].to_u64()
+        g.device.graph_launch(graphs[width], g.stream)?
+    }
+    let out: Vec<i64> = Vec.filled(7+width, 0)
+    g.device.copy_d2h<i64>(mut out, view<i64>(b.d_tokens+8, 7+width), g.stream)?
+    out
+}
+
+pub fn prompt_eight(g: Native, graph: u64, b: WorkBufs, ids: [i64], pos: i64) -> i64 fails { std.gpu.Error } {
+    g.device.copy_h2d<i64>(view<i64>(b.d_tokens,8), ids, g.stream)?
+    g.device.copy_h2d<i64>(view<i64>(b.d_pos,1), [pos], g.stream)?
+    g.device.graph_launch(graph, g.stream)?
+    let out: Vec<i64> = [0]
+    g.device.copy_d2h<i64>(mut out, view<i64>(b.d_next_tokens + 56, 1), g.stream)?
+    out[0]
+}
+
+pub fn save_context(g: Native, st: KvState, df: DFlashWeights, dfs: DFlashState, b: WorkBufs,
+                    pos: i64, kept: i32, rollback: bool) fails { std.gpu.Error, LoadError } {
+    if rollback {
+        restore.launch(at<u64>(st.conv_k_tbl), at<u64>(st.conv_v_tbl), at<u64>(st.conv_attn_tbl),
+                       at<u64>(st.conv_mlp_tbl), kept.to_u32(), cfg(g, 48, 12, 256, 0))?
+    }
+    if commit_dflash_context(g, df, dfs, b.d_taps, pos, kept)? != 0 {
+        fail LoadError { msg: "could not commit accepted draft context" }
+    }
+}
+
+pub fn finish_stream(g: Native) fails { std.gpu.Error } {
+    g.device.stream_sync(g.stream)?
+}

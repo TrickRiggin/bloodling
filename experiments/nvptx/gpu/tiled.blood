@@ -1,0 +1,73 @@
+namespace lab
+
+// One valid pair per warp. A block has eight warps, 64 bytes of dynamic
+// shared memory, and exactly 256 threads. Only thread 0 writes the result.
+@device
+pub fn finish(value: f32, id: u32, dst: u64, last: bool) {
+    let best = value
+    let index = id
+    let delta = 16u32
+    while delta > 0 {
+        let v = std.gpu.shfl_down_f32(best, delta)
+        let k = std.gpu.shfl_down_u32(index, delta)
+        if v > best || (v == best && k < index) { best = v; index = k }
+        delta = delta >> 1
+    }
+    let lane = std.gpu.tid_x() & 31
+    let warp = std.gpu.tid_x() >> 5
+    let base = std.gpu.smem_base()
+    if lane == 0 {
+        std.gpu.st_s_f32(base + warp * 4, best)
+        std.gpu.st_s_u32(base + 32 + warp * 4, index)
+    }
+    std.gpu.sync()
+    if warp == 0 {
+        // Repeating the eight pairs lets the whole warp participate.
+        let off = (lane & 7) * 4
+        best = std.gpu.ld_s_f32(base + off)
+        index = std.gpu.ld_s_u32(base + 32 + off)
+        delta = 4
+        while delta > 0 {
+            let v = std.gpu.shfl_down_f32(best, delta)
+            let k = std.gpu.shfl_down_u32(index, delta)
+            if v > best || (v == best && k < index) { best = v; index = k }
+            delta = delta >> 1
+        }
+        if lane == 0 {
+            if last { std.gpu.st_g_u64(dst, index.to_u64()) }
+            else {
+                std.gpu.st_g_f32(dst, best)
+                std.gpu.st_g_u32(dst + 4, index)
+            }
+        }
+    }
+}
+
+// Grid x = 256 * rows. The next block in the same row handles the
+// next 256 scores. Each block revisits its stripe until the row ends.
+@device
+pub fn stripe_max(scores: std.gpu.Ptr<f32>, n: u32, scratch: u64) {
+    let b = std.gpu.bid_x()
+    let base = (b >> 8).to_u64() * n.to_u64()
+    let best: f32 = -1.0e38
+    let index = 0u32
+    let j = ((b & 255) << 8) + std.gpu.tid_x()
+    while j < n {
+        let v = scores[base + j.to_u64()]
+        if v > best { best = v; index = j }
+        j += 65536
+    }
+    finish(best, index, scratch + b.to_u64() * 8, false)
+}
+
+@kernel("blood_stripes", max_threads: 256)
+pub fn stripes(scores: std.gpu.Ptr<f32>, n: u32, scratch: u64) {
+    stripe_max(scores,n,scratch)
+}
+
+@kernel("blood_merge", max_threads: 256)
+pub fn merge(scratch: u64, output: u64) {
+    let b = std.gpu.bid_x().to_u64()
+    let ptr = scratch + (b * 256 + std.gpu.tid_x().to_u64()) * 8
+    finish(std.gpu.ld_g_f32(ptr), std.gpu.ld_g_u32(ptr + 4), output + b * 8, true)
+}

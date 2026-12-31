@@ -8,9 +8,15 @@ Bloodling runs **Inkling 2 Mini and DFlash2 on a single RTX 5090**. [Blood](http
 
 The target is a 26.4B looped mixture of experts. Bloodling keeps the native NVFP4 and MXFP8 expert weights and uses FP8 dense weights by default. The server supports greedy generation, seeded top-p sampling, reasoning output, stop sequences and a 65,536-token default context.
 
+## Experimental all-Blood server
+
+[Bloodling can now run all 86 GPU kernels in Blood](experiments/nvptx/README.md). On the same RTX 5090, four passes per build averaged **39.48 seconds in Blood and 41.56 seconds with our handwritten CUDA kernels** for the same 50 requests. All responses, reasoning, finish reasons and token counts matched. See the [paired measurements and limits](experiments/nvptx/results.md).
+
+This opt-in FP8 build uses a patched experimental Blood compiler, LLVM's PTX backend, NVIDIA's assembler and the NVIDIA driver. The default build below still uses CUDA C++.
+
 ## RTX 5090 results
 
-Across 50 requests the mean total wall time fell from **79.8 to 43.2 seconds**. Each build generated 12,255 tokens per pass. All response text, reasoning text, finish reasons and token counts matched across the four passes.
+From launch to the current default CUDA build, mean total time for 50 requests fell from **79.8 to 43.2 seconds**. Each build generated 12,255 tokens per pass. All response text, reasoning text, finish reasons and token counts matched across the four passes.
 
 | Decode after first output | Launch, tokens/s | Current, tokens/s | Change |
 | --- | ---: | ---: | ---: |

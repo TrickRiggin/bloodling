@@ -1,0 +1,68 @@
+namespace lab
+
+pub fn record_spec(_g: u64, w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>,
+                   df: DFlashWeights, dfs: DFlashState, adaptive: bool)
+                   -> Vec<u64> needs { BlCuda } fails { LoadError } {
+    let graphs: Vec<u64> = []
+    ok(BlCuda.seed_step(b.d_tokens, b.d_pos, 1, 0), "seed")?
+    ok(launch_dflash_draft(w, df, dfs, true, false), "draft warmup")?
+    ok(BlCuda.set_spec_record(1), "enable history")?
+    ok(launch_forward_48(w, st, b, plan), "target warmup")?
+    ok(BlCuda.sync(), "warmup")?
+    reset_kv_state(st)
+    if adaptive {
+        let cap = BlCuda.adaptive_begin(b.d_next_tokens + 64)
+        if cap == 0 { fail LoadError { msg: "adaptive graph unavailable" } }
+        ok(launch_dflash_draft(w, df, dfs, true, false), "adaptive draft")?
+        for i in 1u64..9u64 {
+            ok(BlCuda.adaptive_branch(cap, i.to_i32()), "adaptive branch")?
+            ok(launch_forward_rows(w, st, b, plan, i.to_i32()), "verify")?
+        }
+        graphs.push(BlCuda.adaptive_end(cap, 1))
+    } else {
+        ok(BlCuda.graph_begin(), "round graph")?
+        ok(launch_dflash_draft(w, df, dfs, true, false), "draft")?
+        ok(launch_forward_48(w, st, b, plan), "verify")?
+        graphs.push(BlCuda.graph_end())
+    }
+    if graphs[0] == 0 { fail LoadError { msg: "round graph failed" } }
+    for _ in 1u64..8u64 { graphs.push(0) }
+    ok(BlCuda.graph_begin(), "prompt graph")?
+    ok(launch_forward_48(w, st, b, plan), "prompt")?
+    graphs.push(BlCuda.graph_end())
+    ok(BlCuda.set_spec_record(0), "disable history")?
+    if graphs[8] == 0 { fail LoadError { msg: "prompt graph failed" } }
+    graphs
+}
+
+pub fn verify_round(_g: u64, graphs: Vec<u64>, b: WorkBufs, input: i64, pos: i64, adaptive: bool)
+                    -> Vec<i64> needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.seed_step(b.d_tokens, b.d_pos, input, pos), "seed")?
+    ok(BlCuda.graph_launch(graphs[0]), "round replay")?
+    let count = if adaptive { 16u64 } else { 15u64 }
+    let out: Vec<i64> = Vec.filled(count, 0)
+    ok(BlCuda.download_i64(mut out, b.d_tokens + 8, count.to_i64()), "result")?
+    if adaptive {
+        if out[15] < 1 || out[15] > 8 { fail LoadError { msg: "invalid CUDA width" } }
+        return out[0..(7+out[15].to_u64())].to_vec()
+    }
+    out
+}
+
+pub fn prompt_eight(_g: u64, graph: u64, b: WorkBufs, ids: [i64], pos: i64) -> i64 needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.upload_i64(b.d_tokens, ids, 8), "prompt tokens")?
+    ok(BlCuda.upload_i64(b.d_pos, [pos], 1), "position")?
+    ok(BlCuda.graph_launch(graph), "prompt replay")?
+    let out: Vec<i64> = [0]
+    ok(BlCuda.download_i64(mut out, b.d_next_tokens+56, 1), "prompt result")?
+    out[0]
+}
+
+pub fn save_context(_g: u64, st: KvState, df: DFlashWeights, dfs: DFlashState, b: WorkBufs,
+                    pos: i64, kept: i32, rollback: bool) needs { BlCuda } fails { LoadError } {
+    if rollback {
+        ok(BlCuda.rollback_convs(st.conv_k_tbl, st.conv_v_tbl, st.conv_attn_tbl, st.conv_mlp_tbl, kept), "restore")?
+    }
+    ok(commit_dflash_context(df, dfs, b.d_taps, pos, kept), "commit draft context")?
+}
+pub fn finish_stream(_g: u64) needs { BlCuda } fails { LoadError } { ok(BlCuda.sync(), "sync")? }

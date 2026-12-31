@@ -1,0 +1,51 @@
+namespace lab
+
+@kernel("blood_seed", max_threads: 1)
+pub fn seed(tokens: std.gpu.Ptr<i64>, position: std.gpu.Ptr<i64>, input: i64, pos: i64) {
+    tokens[0] = input
+    position[0] = pos
+}
+
+pub fn open_backend() -> Native fails { std.gpu.Error } {
+    let device = std.gpu.open()?
+    Native { device, stream: device.stream_create()?, scratch: ng_alloc(67108864)?, record: 0, width: 0, cursor: 0 }
+}
+
+pub fn record_step(g: Native, w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>)
+                   -> u64 fails { std.gpu.Error, LoadError } {
+    seed.launch(at<i64>(b.d_tokens), at<i64>(b.d_pos), 0, 0, cfg_seed(g))?
+    let warm = launch_forward_48(g, w, st, b, plan)?
+    if warm != 0 { fail LoadError { msg: "eager forward failed ($warm)" } }
+    g.device.stream_sync(g.stream)?
+    reset_kv_state(st)?
+    g.device.graph_begin(g.stream)?
+    let rc = launch_forward_48(g, w, st, b, plan)?
+    if rc != 0 { fail LoadError { msg: "capture failed ($rc)" } }
+    g.device.graph_end(g.stream)?
+}
+
+priv fn cfg_seed(g: Native) -> std.gpu.Launch {
+    std.gpu.Launch { stream: g.stream, grid: 1, block: 1 }
+}
+
+pub fn replay(g: Native, b: WorkBufs, graph: u64, input: i64, pos: i64) -> i64 fails { std.gpu.Error } {
+    seed.launch(at<i64>(b.d_tokens), at<i64>(b.d_pos), input, pos, cfg_seed(g))?
+    g.device.graph_launch(graph, g.stream)?
+    let out: Vec<i64> = [0]
+    g.device.copy_d2h<i64>(mut out, view<i64>(b.d_next_tokens, 1), g.stream)?
+    out[0]
+}
+
+pub fn download_logits(g: Native, b: WorkBufs) -> Vec<f32> fails { std.gpu.Error } {
+    g.device.download<f32>(view<f32>(b.d_logits, UNPADDED_VOCAB.to_u64()))?
+}
+
+pub fn release_graph(g: Native, graph: u64) fails { std.gpu.Error } {
+    g.device.graph_destroy(graph)?
+}
+
+pub fn close_backend(g: Native) fails { std.gpu.Error } {
+    g.device.stream_destroy(g.stream)?
+    let _ = ng_free(g.scratch)?
+    g.device.close()
+}

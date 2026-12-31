@@ -1,0 +1,257 @@
+namespace lab
+
+// Match the trained model's BF16 boundaries and the release's summation
+// order. It matters for recurrence across the three passes.
+@device
+pub fn warp_total(v: f32) -> f32 {
+    let x = v
+    x += std.gpu.shfl_xor_f32(x, 16)
+    x += std.gpu.shfl_xor_f32(x, 8)
+    x += std.gpu.shfl_xor_f32(x, 4)
+    x += std.gpu.shfl_xor_f32(x, 2)
+    x + std.gpu.shfl_xor_f32(x, 1)
+}
+
+@device
+pub fn block_total(v: f32, sm: u32, warps: u32) -> f32 {
+    let t = std.gpu.tid_x()
+    let x = warp_total(v)
+    if (t & 31) == 0 { std.gpu.st_s_f32(sm + (t >> 5) * 4, x) }
+    std.gpu.sync()
+    let lane = t & 31
+    warp_total(if lane < warps { std.gpu.ld_s_f32(sm + lane * 4) } else { 0.0f32 })
+}
+
+@device
+pub fn inverse_rms(total: f32) -> f32 {
+    std.gpu.rsqrt_f32(std.gpu.fma_f32(total, 1.0f32 / 2304.0, 1.0e-6))
+}
+
+@device
+pub fn to_bits16(x: f32) -> u16 { (std.gpu.round_bf16(x).to_bits() >> 16).to_u16() }
+
+@device
+pub fn expand16(x: u16) -> f32 { std.f32.from_bits(x.to_u32() << 16) }
+
+@kernel("blood_embed", max_threads: 256)
+pub fn embed(tokens: std.gpu.Ptr<u64>, rows: std.gpu.Ptr<u16>, norm: std.gpu.Ptr<f32>, out: std.gpu.Ptr<f32>) {
+    let m = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x().to_u64()
+    let base = tokens[m] * 2304 + t
+    let sum: f32 = 0.0
+    for i in 0u64..9u64 {
+        let x = expand16(rows[base + i * 256])
+        sum = std.gpu.fma_f32(x, x, sum)
+    }
+    let inv = inverse_rms(block_total(sum, std.gpu.smem_base(), 8))
+    for i in 0u64..9u64 {
+        let j = t + i * 256
+        out[m * 2304 + j] = std.gpu.round_bf16(expand16(rows[base + i * 256]) * inv * norm[j])
+    }
+}
+
+@device
+priv fn octet(sm: u32, lane: u32) -> f32 {
+    let a = std.gpu.ld_s_f32(sm + (lane & 7) * 4)
+    a += std.gpu.shfl_xor_f32(a, 4)
+    a += std.gpu.shfl_xor_f32(a, 2)
+    a + std.gpu.shfl_xor_f32(a, 1)
+}
+
+// Concatenate two individually normalized residuals. One block per
+// (group, token). H may be shared while messages are always per group.
+@kernel("blood_join", max_threads: 256)
+pub fn join_hidden(h: std.gpu.Ptr<f32>, shared: u32, msg: std.gpu.Ptr<f32>, rows: u32,
+                   out: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x().to_u64()
+    let m = std.gpu.bid_x().to_u64()
+    let r = std.gpu.bid_y().to_u64() * rows.to_u64() + m
+    let i = r * 2304
+    let j = if shared != 0 { m * 2304 } else { i }
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    for k in 0u64..9u64 {
+        let p = t + k * 256
+        let x = h[j + p]
+        let y = msg[i + p]
+        a = std.gpu.fma_f32(x, x, a)
+        b = std.gpu.fma_f32(y, y, b)
+    }
+    let sm = std.gpu.smem_base()
+    let sa = warp_total(a)
+    let sb = warp_total(b)
+    let lane = t.to_u32() & 31
+    if lane == 0 {
+        std.gpu.st_s_f32(sm + (t.to_u32() >> 5) * 4, sa)
+        std.gpu.st_s_f32(sm + 32 + (t.to_u32() >> 5) * 4, sb)
+    }
+    std.gpu.sync()
+    let va = inverse_rms(octet(sm, lane))
+    let vb = inverse_rms(octet(sm + 32, lane))
+    for k in 0u64..9u64 {
+        let p = t + k * 256
+        out[i * 2 + p] = std.gpu.round_bf16(h[j + p] * va)
+        out[i * 2 + 2304 + p] = std.gpu.round_bf16(msg[i + p] * vb)
+    }
+}
+
+@device
+priv fn gate_dot(a: u32, b: u32, x: (f32, f32, f32, f32), start: f32) -> f32 {
+    let s = std.gpu.fma_f32(std.f32.from_bits(b & 0xffff0000u32), x.3, start)
+    s = std.gpu.fma_f32(std.f32.from_bits(b << 16), x.2, s)
+    s = std.gpu.fma_f32(std.f32.from_bits(a & 0xffff0000u32), x.1, s)
+    std.gpu.fma_f32(std.f32.from_bits(a << 16), x.0, s)
+}
+
+@kernel("blood_gate_down", max_threads: 128)
+pub fn gate_down(cat: u64, w: u64, rows: u32, out: std.gpu.Ptr<f32>) {
+    let lane = std.gpu.tid_x() & 31
+    let slot = std.gpu.global_id_x() >> 5
+    let wt = w + ((std.gpu.bid_y() * 64 + (slot & 63)) * 9216 + lane * 16).to_u64()
+    let base = (std.gpu.bid_y() * rows * 64 + slot).to_u64()
+    let x = cat + (base >> 6) * 18432 + lane.to_u64() * 32
+    let acc: f32 = 0.0
+    for i in 0u64..18u64 {
+        let a = std.gpu.ld_v4_u32(wt + i * 512)
+        let lo = std.gpu.ld_v4_f32(x + i * 1024)
+        let hi = std.gpu.ld_v4_f32(x + i * 1024 + 16)
+        acc = gate_dot(a.0, a.1, lo, acc)
+        acc = gate_dot(a.2, a.3, hi, acc)
+    }
+    acc = warp_total(acc)
+    if lane == 0 { out[base] = std.gpu.round_bf16(acc) }
+}
+
+@kernel("blood_gate_apply", max_threads: 256)
+pub fn gate_apply(h: std.gpu.Ptr<f32>, shared: u32, msg: std.gpu.Ptr<f32>, vec: std.gpu.Ptr<u64>,
+                  rows: u32, forget: std.gpu.Ptr<u64>, gain: std.gpu.Ptr<u64>, out: std.gpu.Ptr<f32>) {
+    let lane = (std.gpu.tid_x() & 31).to_u64()
+    let c = (std.gpu.global_id_x() >> 5).to_u64()
+    let g = std.gpu.bid_y().to_u64()
+    let w = (g * 2304 + c) * 32 + lane
+    let f = forget[w]
+    let z = gain[w]
+    let f0 = std.f32.from_bits(f.to_u32())
+    let f1 = std.f32.from_bits((f >> 32).to_u32())
+    let g0 = std.f32.from_bits(z.to_u32())
+    let g1 = std.f32.from_bits((z >> 32).to_u32())
+    let m = 0u64
+    while m < rows.to_u64() {
+        let r = g * rows.to_u64() + m
+        let pair = vec[r * 32 + lane]
+        let a = std.f32.from_bits(pair.to_u32())
+        let b = std.f32.from_bits((pair >> 32).to_u32())
+        let df = warp_total(std.gpu.fma_f32(f0, a, f1 * b))
+        let dg = warp_total(std.gpu.fma_f32(g0, a, g1 * b))
+        if lane == 0 {
+            let i = r * 2304 + c
+            let j = if shared != 0 { m * 2304 + c } else { i }
+            out[i] = std.gpu.fma_f32(1.0 - limited(df, 1.0), h[j], limited(dg, 1.0) * msg[i])
+        }
+        m += 1
+    }
+}
+
+@kernel("blood_gate_norm", max_threads: 256)
+pub fn gate_norm(src: std.gpu.Ptr<f32>, rows: u32, norm: std.gpu.Ptr<f32>, y: u64, z: u64) {
+    let t = std.gpu.tid_x().to_u64()
+    let g = std.gpu.bid_y().to_u64()
+    let r = g * rows.to_u64() + std.gpu.bid_x().to_u64()
+    let base = r * 2304
+    let off = g * 2304
+    // Keep one strip in registers. Interleaving optional stores with
+    // the loads would force the compiler to handle a possible alias.
+    let v0 = src[base + t + 0]
+    let v1 = src[base + t + 256]
+    let v2 = src[base + t + 512]
+    let v3 = src[base + t + 768]
+    let v4 = src[base + t + 1024]
+    let v5 = src[base + t + 1280]
+    let v6 = src[base + t + 1536]
+    let v7 = src[base + t + 1792]
+    let v8 = src[base + t + 2048]
+    let sum: f32 = 0.0
+    sum = std.gpu.fma_f32(v0, v0, sum)
+    sum = std.gpu.fma_f32(v1, v1, sum)
+    sum = std.gpu.fma_f32(v2, v2, sum)
+    sum = std.gpu.fma_f32(v3, v3, sum)
+    sum = std.gpu.fma_f32(v4, v4, sum)
+    sum = std.gpu.fma_f32(v5, v5, sum)
+    sum = std.gpu.fma_f32(v6, v6, sum)
+    sum = std.gpu.fma_f32(v7, v7, sum)
+    sum = std.gpu.fma_f32(v8, v8, sum)
+    if y != 0 {
+        let w0 = norm[off + t + 0]
+        let w1 = norm[off + t + 256]
+        let w2 = norm[off + t + 512]
+        let w3 = norm[off + t + 768]
+        let w4 = norm[off + t + 1024]
+        let w5 = norm[off + t + 1280]
+        let w6 = norm[off + t + 1536]
+        let w7 = norm[off + t + 1792]
+        let w8 = norm[off + t + 2048]
+        let sm = std.gpu.smem_base()
+        let sq = warp_total(sum)
+        let lane = t.to_u32() & 31
+        if lane == 0 { std.gpu.st_s_f32(sm + (t.to_u32() >> 5) * 4, sq) }
+        std.gpu.sync()
+        let inv = inverse_rms(octet(sm, lane))
+        let dst = y + (base + t) * 2
+        std.gpu.st_g_u16(dst + 0, to_bits16(v0 * inv * w0))
+        std.gpu.st_g_u16(dst + 512, to_bits16(v1 * inv * w1))
+        std.gpu.st_g_u16(dst + 1024, to_bits16(v2 * inv * w2))
+        std.gpu.st_g_u16(dst + 1536, to_bits16(v3 * inv * w3))
+        std.gpu.st_g_u16(dst + 2048, to_bits16(v4 * inv * w4))
+        std.gpu.st_g_u16(dst + 2560, to_bits16(v5 * inv * w5))
+        std.gpu.st_g_u16(dst + 3072, to_bits16(v6 * inv * w6))
+        std.gpu.st_g_u16(dst + 3584, to_bits16(v7 * inv * w7))
+        std.gpu.st_g_u16(dst + 4096, to_bits16(v8 * inv * w8))
+    }
+    if z != 0 {
+        let dst = z + (base + t) * 4
+        std.gpu.st_g_f32(dst + 0, v0)
+        std.gpu.st_g_f32(dst + 1024, v1)
+        std.gpu.st_g_f32(dst + 2048, v2)
+        std.gpu.st_g_f32(dst + 3072, v3)
+        std.gpu.st_g_f32(dst + 4096, v4)
+        std.gpu.st_g_f32(dst + 5120, v5)
+        std.gpu.st_g_f32(dst + 6144, v6)
+        std.gpu.st_g_f32(dst + 7168, v7)
+        std.gpu.st_g_f32(dst + 8192, v8)
+    }
+}
+
+@kernel("blood_join_prompt", max_threads: 256)
+pub fn join_prompt(h: std.gpu.Ptr<f32>, shared: u32, msg: std.gpu.Ptr<f32>, rows: u32,
+                   out: std.gpu.Ptr<u16>) {
+    let t = std.gpu.tid_x().to_u64()
+    let m = std.gpu.bid_x().to_u64()
+    let r = std.gpu.bid_y().to_u64() * rows.to_u64() + m
+    let i = r * 2304
+    let j = if shared != 0 { m * 2304 } else { i }
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    for k in 0u64..9u64 {
+        let p = t + k * 256
+        let x = h[j + p]
+        let y = msg[i + p]
+        a = std.gpu.fma_f32(x, x, a)
+        b = std.gpu.fma_f32(y, y, b)
+    }
+    let sm = std.gpu.smem_base()
+    let sa = warp_total(a)
+    let sb = warp_total(b)
+    let lane = t.to_u32() & 31
+    if lane == 0 {
+        std.gpu.st_s_f32(sm + (t.to_u32() >> 5) * 4, sa)
+        std.gpu.st_s_f32(sm + 32 + (t.to_u32() >> 5) * 4, sb)
+    }
+    std.gpu.sync()
+    let va = inverse_rms(octet(sm, lane))
+    let vb = inverse_rms(octet(sm + 32, lane))
+    for k in 0u64..9u64 {
+        let p = t + k * 256
+        out[i * 2 + p] = to_bits16(h[j + p] * va)
+        out[i * 2 + 2304 + p] = to_bits16(msg[i + p] * vb)
+    }
+}

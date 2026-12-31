@@ -1,0 +1,39 @@
+namespace lab
+
+pub fn ok(rc: i32, op: str) fails { LoadError } {
+    if rc != 0 { fail LoadError { msg: "$op failed ($rc)" } }
+}
+pub fn open_backend() -> u64 needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.init(0), "CUDA init")?
+    0
+}
+pub fn record_step(_g: u64, w: ModelWeights, st: KvState, b: WorkBufs, plan: Vec<Visit>)
+                   -> u64 needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.seed_step(b.d_tokens, b.d_pos, 0, 0), "warmup seed")?
+    ok(launch_forward_48(w, st, b, plan), "eager forward")?
+    ok(BlCuda.sync(), "warmup")?
+    reset_kv_state(st)
+    ok(BlCuda.graph_begin(), "begin capture")?
+    ok(launch_forward_48(w, st, b, plan), "graph forward")?
+    let exec = BlCuda.graph_end()
+    if exec == 0 { fail LoadError { msg: "capture failed" } }
+    exec
+}
+pub fn replay(_g: u64, b: WorkBufs, graph: u64, input: i64, pos: i64) -> i64 needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.seed_step(b.d_tokens, b.d_pos, input, pos), "seed")?
+    ok(BlCuda.graph_launch(graph), "replay")?
+    let out: Vec<i64> = [0]
+    ok(BlCuda.download_i64(mut out, b.d_next_tokens, 1), "token download")?
+    out[0]
+}
+pub fn download_logits(_g: u64, b: WorkBufs) -> Vec<f32> needs { BlCuda } fails { LoadError } {
+    let scores: Vec<f32> = Vec.filled(UNPADDED_VOCAB.to_u64(), 0.0)
+    ok(BlCuda.download_f32(mut scores, b.d_logits, UNPADDED_VOCAB.to_i64()), "score download")?
+    scores
+}
+pub fn release_graph(_g: u64, graph: u64) needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.graph_destroy(graph), "graph destroy")?
+}
+pub fn close_backend(_g: u64) needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.sync(), "sync")?
+}

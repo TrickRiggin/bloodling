@@ -1,0 +1,10 @@
+namespace lab
+
+pub fn capture_shape(_g: u64, w: ModelWeights, st: KvState, pf: WorkBufs, b: WorkBufs,
+                     plan: Vec<Visit>, m: i32) -> u64 needs { BlCuda } fails { LoadError } {
+    ok(BlCuda.prefill_graph_begin(pf.d_pos),"begin prompt capture")?
+    ok(launch_forward_48_prefill(w,st,pf,b,plan,m,false),"prompt forward")?
+    let handle = BlCuda.graph_end()
+    if handle == 0 { fail LoadError { msg: "prompt capture failed at $m rows" } }
+    handle
+}

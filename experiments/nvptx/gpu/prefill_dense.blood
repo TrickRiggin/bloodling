@@ -1,0 +1,171 @@
+namespace lab
+
+// Prefill tiles. A block covers 64 output channels and 32 or 64 tokens.
+// Each warp owns a 16 by 16 fragment. Four padding words per row keep
+// consecutive shared-memory rows on different banks.
+@device
+pub fn store4_words(p: u32, a: (u32, u32, u32, u32)) {
+    std.gpu.store_shared4(p,a.0,a.1,a.2,a.3)
+}
+
+@device
+pub fn mma_a(a: (u32,u32,u32,u32), b: (u32,u32,u32,u32), d: (f32,f32,f32,f32))
+             -> (f32,f32,f32,f32) {
+    std.gpu.mma_m16n8k16_bf16(a.0, a.1, a.2, a.3, b.0, b.2, d.0, d.1, d.2, d.3)
+}
+
+@device
+pub fn mma_b(a: (u32,u32,u32,u32), b: (u32,u32,u32,u32), d: (f32,f32,f32,f32))
+             -> (f32,f32,f32,f32) {
+    std.gpu.mma_m16n8k16_bf16(a.0, a.1, a.2, a.3, b.1, b.3, d.0, d.1, d.2, d.3)
+}
+
+@device
+pub fn tile_store(out: std.gpu.Ptr<f32>, scale: f32, m: u32, c: u32, rows: u32, n: u32,
+                  v0: f32, v1: f32, v2: f32, v3: f32) {
+    let i = (m*n+c).to_u64()
+    let step = n.to_u64()
+    if m < rows { out[i] = std.gpu.round_bf16(v0*scale) }
+    if m+1 < rows { out[i+step] = std.gpu.round_bf16(v1*scale) }
+    if m+8 < rows { out[i+8*step] = std.gpu.round_bf16(v2*scale) }
+    if m+9 < rows { out[i+9*step] = std.gpu.round_bf16(v3*scale) }
+}
+
+@device
+priv fn dense_prompt(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, cols: u32, width: u32,
+                     seg: std.gpu.Ptr<u32>, ns: u32, out: std.gpu.Ptr<f32>, wide: bool) {
+    let c0 = std.gpu.bid_x()*64
+    let m0 = std.gpu.bid_y()*(if wide { 64u32 } else { 32u32 })
+    let t = std.gpu.tid_x()
+    let lane = t & 31
+    let wg = t >> 6
+    let wt = (t >> 5) & 1
+    let g = lane >> 2
+    let ca = c0 + wg*16 + g
+    let cb = ca + 8
+    let m = m0 + wt*16 + (t&3)*2
+    let src_c = c0 + (t >> 2)
+    let sr = if wide { t>>2 } else { t>>3 }
+    let dx = if wide { (t&3)*32 } else { (t&7)*16 }
+    let src_m = m0 + sr
+    let wa = w + ((if src_c < cols { src_c } else { 0u32 })*width + (t&3)*16).to_u64()
+    let sm = std.gpu.smem_base()
+    let sw = sm + (t >> 2)*144 + (t&3)*32
+    let sx = sm + 9216 + sr*144 + dx
+    let ptr = sm + (lane & 15)*144 + (lane >> 4)*16
+    let aw = ptr + wg*2304
+    let ax = ptr + 9216 + wt*2304
+
+    // A 64-channel tile can cross boundaries in the projection table.
+    // Run each intersected input slab once, writing only its own columns.
+    let mask = if ns == 0 { 1u32 } else { 0u32 }
+    let i = 0u64
+    while i < ns.to_u64()*3 {
+        if seg[i+1] > c0 && seg[i] < c0+64 { mask |= 1u32 << seg[i+2] }
+        i += 3
+    }
+    let slab_a = which(seg,ns,ca)
+    let slab_b = which(seg,ns,cb)
+    for slab in 0u32..3u32 {
+        if (mask & (1u32 << slab)) == 0 { continue }
+        let xp = x + ((slab*rows + (if src_m < rows { src_m } else { 0u32 }))*width*2 + dx).to_u64()
+        let d = (0.0f32,0.0f32,0.0f32,0.0f32)
+        let e = d
+        let f = d
+        let r = d
+        let w0 = std.gpu.read4(wa+0)
+        let x0 = std.gpu.read4(xp+0)
+        let x1 = if wide { std.gpu.read4(xp+16) } else { (0u32,0u32,0u32,0u32) }
+        let k = 0u64
+        while k < width.to_u64() {
+            store4_words(sw+0,(std.gpu.e4m3x2_to_bf16x2(w0.0.to_u16()),std.gpu.e4m3x2_to_bf16x2((w0.0>>16).to_u16()),
+                           std.gpu.e4m3x2_to_bf16x2(w0.1.to_u16()),std.gpu.e4m3x2_to_bf16x2((w0.1>>16).to_u16())))
+            store4_words(sw+16,(std.gpu.e4m3x2_to_bf16x2(w0.2.to_u16()),std.gpu.e4m3x2_to_bf16x2((w0.2>>16).to_u16()),
+                           std.gpu.e4m3x2_to_bf16x2(w0.3.to_u16()),std.gpu.e4m3x2_to_bf16x2((w0.3>>16).to_u16())))
+            store4_words(sx+0,x0)
+            if wide { store4_words(sx+16,x1) }
+            if k+64 < width.to_u64() {
+                w0 = std.gpu.read4(wa+k+64)
+                x0 = std.gpu.read4(xp+k*2+128)
+                if wide { x1 = std.gpu.read4(xp+k*2+144) }
+            }
+            std.gpu.sync()
+            for j in 0u32..4u32 {
+                let a = std.gpu.matrix_load4(aw+j*32)
+                let b = std.gpu.matrix_load4(ax+j*32)
+                d = mma_a(a,b,d)
+                e = mma_b(a,b,e)
+                if wide {
+                    let c = std.gpu.matrix_load4(ax+4608+j*32)
+                    f = mma_a(a,c,f)
+                    r = mma_b(a,c,r)
+                }
+            }
+            std.gpu.sync()
+            k += 64
+        }
+        if ca < cols && slab_a == slab {
+            tile_store(out, scales[ca.to_u64()], m, ca, rows, cols, d.0,d.1,e.0,e.1)
+            if wide { tile_store(out, scales[ca.to_u64()], m+32, ca, rows, cols, f.0,f.1,r.0,r.1) }
+        }
+        if cb < cols && slab_b == slab {
+            tile_store(out, scales[cb.to_u64()], m, cb, rows, cols, d.2,d.3,e.2,e.3)
+            if wide { tile_store(out, scales[cb.to_u64()], m+32, cb, rows, cols, f.2,f.3,r.2,r.3) }
+        }
+        std.gpu.sync()
+    }
+}
+
+@kernel("blood_prompt_proj", max_threads: 256)
+pub fn prompt_proj(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, cols: u32,
+                   seg: std.gpu.Ptr<u32>, ns: u32, out: std.gpu.Ptr<f32>) {
+    dense_prompt(x,rows,w,scales,cols,2304,seg,ns,out,false)
+}
+@kernel("blood_prompt_out", max_threads: 256)
+pub fn prompt_out(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, out: std.gpu.Ptr<f32>) {
+    dense_prompt(x,rows,w,scales,2304,3072,std.gpu.Ptr<u32> { addr: 0 },0,out,false)
+}
+
+// Wider tiles amortize weight loads on prompts with at least 512 rows.
+@kernel("blood_prompt_proj64", max_threads: 256)
+pub fn prompt_proj64(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, cols: u32,
+                   seg: std.gpu.Ptr<u32>, ns: u32, out: std.gpu.Ptr<f32>) {
+    dense_prompt(x,rows,w,scales,cols,2304,seg,ns,out,true)
+}
+@kernel("blood_prompt_out64", max_threads: 256)
+pub fn prompt_out64(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, out: std.gpu.Ptr<f32>) {
+    dense_prompt(x,rows,w,scales,2304,3072,std.gpu.Ptr<u32> { addr: 0 },0,out,true)
+}
+
+// The two temporal projections share this convolution. State changes
+// only after all rows finish reading the original three taps.
+@kernel("blood_prompt_conv", max_threads: 256)
+pub fn prompt_conv(x: std.gpu.Ptr<f32>, filter: u64, state: std.gpu.Ptr<f32>, out: std.gpu.Ptr<f32>) {
+    let c = std.gpu.global_id_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    let a = if m < 3 { state[m*2304+c] } else { x[(m-3)*2304+c] }
+    let b = if m < 2 { state[(m+1)*2304+c] } else { x[(m-2)*2304+c] }
+    let d = if m < 1 { state[4608+c] } else { x[(m-1)*2304+c] }
+    let v = x[m*2304+c]
+    let w = std.gpu.ld_v4_f32(filter + c*16)
+    let u = std.gpu.fma_f32(w.0, a, w.1*b)
+    u = std.gpu.fma_f32(w.2,d,u)
+    u = std.gpu.fma_f32(w.3,v,u)
+    out[m*2304+c] = (u+v)*0.44721359549995793
+}
+
+@device
+pub fn active(rows: u32, cursor: u64) -> u64 {
+    if cursor == 0 { return rows.to_u64() }
+    let remaining = std.gpu.ld_g_u64(cursor+8) - std.gpu.ld_g_u64(cursor)
+    if remaining < rows.to_u64() { remaining } else { rows.to_u64() }
+}
+
+@kernel("blood_prompt_state", max_threads: 256)
+pub fn prompt_state(x: std.gpu.Ptr<f32>, rows: u32, state: std.gpu.Ptr<f32>, cursor: u64) {
+    let n = active(rows,cursor)
+    let c = std.gpu.global_id_x().to_u64()
+    for j in 0u64..3u64 {
+        state[j*2304+c] = x[(n-3+j)*2304 + c]
+    }
+}

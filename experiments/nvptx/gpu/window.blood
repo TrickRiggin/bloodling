@@ -1,0 +1,163 @@
+namespace lab
+
+// Pure Blood draft attention. No inline assembly. Each u64 packs four
+// BF16 components. Each of the four warps sees every fourth position.
+@device
+priv fn four(x: u64) -> (f32, f32, f32, f32) {
+    let a = x.to_u32()
+    let b = (x >> 32).to_u32()
+    (std.f32.from_bits(a << 16), std.f32.from_bits(a & 0xffff0000u32),
+     std.f32.from_bits(b << 16), std.f32.from_bits(b & 0xffff0000u32))
+}
+
+@device
+priv fn pack(v: f32) -> u16 {
+    let b = v.to_bits()
+    if (b & 0x7fffffffu32) > 0x7f800000u32 { return 0x7fffu16 }
+    ((b + 32767 + ((b >> 16) & 1)) >> 16).to_u16()
+}
+
+// Compute exp for a nonpositive softmax difference. Split x * log2(e)
+// into a normal power of two and a residual. Use downward rounding for the scale
+// and separate the high and low terms, as in the CUDA 13.4 reference.
+@device
+pub fn weight(x: f32) -> f32 {
+    let a = std.gpu.fma_f32(x, std.f32.from_bits(0x3bbb989du32), 0.5)
+    let z = if a > 0.0 { a } else { 0.0f32 }
+    let bias = 12582913.0f32
+    let scaled = std.gpu.fma_rm_f32(z, 252.0, bias)
+    let hi = std.gpu.fma_f32(x, std.f32.from_bits(0x3fb8aa3bu32), 12583039.0 - scaled)
+    let lo = std.gpu.fma_f32(x, std.f32.from_bits(0x32a57060u32), hi)
+    std.gpu.ex2_f32(lo) * std.f32.from_bits(scaled.to_bits() << 23)
+}
+
+@device
+pub fn score(q: (f32, f32, f32, f32), key: u64) -> f32 {
+    let k = four(key)
+    let v = std.gpu.fma_f32(q.0, k.0, q.1 * k.1)
+    v = std.gpu.fma_f32(q.2, k.2, v)
+    v = std.gpu.fma_f32(q.3, k.3, v)
+    v += std.gpu.shfl_xor_f32(v, 16)
+    v += std.gpu.shfl_xor_f32(v, 8)
+    v += std.gpu.shfl_xor_f32(v, 4)
+    v += std.gpu.shfl_xor_f32(v, 2)
+    v + std.gpu.shfl_xor_f32(v, 1)
+}
+
+@device
+pub fn extend(acc: (f32, f32, f32, f32, f32, f32), dot: f32, value: u64)
+    -> (f32, f32, f32, f32, f32, f32) {
+    let v = four(value)
+    let up = dot > acc.0
+    let high = if up { dot } else { acc.0 }
+    let dist = std.f32.from_bits((dot - acc.0).to_bits() | 0x80000000u32)
+    let decay = weight(dist)
+    let alpha = if acc.1 > 0.0 { if up { decay } else { 1.0f32 } } else { 0.0f32 }
+    let w = if up { if dot == std.f32.from_bits(0x7f800000u32) { dot - dot } else { 1.0f32 } } else { decay }
+    (high, std.gpu.fma_f32(acc.1, alpha, w),
+     std.gpu.fma_f32(acc.2, alpha, w * v.0), std.gpu.fma_f32(acc.3, alpha, w * v.1),
+     std.gpu.fma_f32(acc.4, alpha, w * v.2), std.gpu.fma_f32(acc.5, alpha, w * v.3))
+}
+
+@kernel("blood_window", max_threads: 128)
+pub fn window(queries: std.gpu.Ptr<u64>, keys: std.gpu.Ptr<u64>, values: std.gpu.Ptr<u64>,
+              past_k: std.gpu.Ptr<u64>, past_v: std.gpu.Ptr<u64>, pos: std.gpu.Ptr<u64>,
+              rows: u32, causal: u32, out: std.gpu.Ptr<u16>) {
+    let t = std.gpu.tid_x()
+    let warp = t >> 5
+    let lane = t & 31
+    let block = std.gpu.bid_x()
+    let head = block & 31
+    let i = block >> 5
+    let frontier = pos[0]
+    let now = frontier + i.to_u64()
+    let lo = if now > 2047 { now - 2047 } else { 0u64 }
+    let hi = if causal != 0 { now + 1 } else { frontier + rows.to_u64() }
+    let base = ((head >> 2) * 32 + lane).to_u64()
+    let vals = four(queries[block.to_u64() * 32 + lane.to_u64()])
+    let scale = std.f32.from_bits(0x3db504f3u32)
+    let q = (vals.0 * scale, vals.1 * scale, vals.2 * scale, vals.3 * scale)
+    let acc: (f32, f32, f32, f32, f32, f32) = (-1.0e38, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let p = lo + warp.to_u64()
+    while p + 28 < frontier {
+        let off0 = ((p + 0) & 2047) * 256 + base
+        let k0 = past_k[off0]
+        let v0 = past_v[off0]
+        let off1 = ((p + 4) & 2047) * 256 + base
+        let k1 = past_k[off1]
+        let v1 = past_v[off1]
+        let off2 = ((p + 8) & 2047) * 256 + base
+        let k2 = past_k[off2]
+        let v2 = past_v[off2]
+        let off3 = ((p + 12) & 2047) * 256 + base
+        let k3 = past_k[off3]
+        let v3 = past_v[off3]
+        let off4 = ((p + 16) & 2047) * 256 + base
+        let k4 = past_k[off4]
+        let v4 = past_v[off4]
+        let off5 = ((p + 20) & 2047) * 256 + base
+        let k5 = past_k[off5]
+        let v5 = past_v[off5]
+        let off6 = ((p + 24) & 2047) * 256 + base
+        let k6 = past_k[off6]
+        let v6 = past_v[off6]
+        let off7 = ((p + 28) & 2047) * 256 + base
+        let k7 = past_k[off7]
+        let v7 = past_v[off7]
+        let dot0 = score(q, k0)
+        let dot1 = score(q, k1)
+        let dot2 = score(q, k2)
+        let dot3 = score(q, k3)
+        let dot4 = score(q, k4)
+        let dot5 = score(q, k5)
+        let dot6 = score(q, k6)
+        let dot7 = score(q, k7)
+        acc = extend(acc, dot0, v0)
+        acc = extend(acc, dot1, v1)
+        acc = extend(acc, dot2, v2)
+        acc = extend(acc, dot3, v3)
+        acc = extend(acc, dot4, v4)
+        acc = extend(acc, dot5, v5)
+        acc = extend(acc, dot6, v6)
+        acc = extend(acc, dot7, v7)
+        p += 32
+    }
+    while p < frontier {
+        let off = (p & 2047) * 256 + base
+        acc = extend(acc, score(q, past_k[off]), past_v[off])
+        p += 4
+    }
+    while p < hi {
+        let off = (p - frontier) * 256 + base
+        acc = extend(acc, score(q, keys[off]), values[off])
+        p += 4
+    }
+    let sm = std.gpu.smem_base()
+    if lane == 0 {
+        std.gpu.st_s_f32(sm + warp * 4, acc.0)
+        std.gpu.st_s_f32(sm + 16 + warp * 4, acc.1)
+    }
+    let ptr = sm + 32 + 16 * t
+    std.gpu.st_s_f32(ptr, acc.2)
+    std.gpu.st_s_f32(ptr + 4, acc.3)
+    std.gpu.st_s_f32(ptr + 8, acc.4)
+    std.gpu.st_s_f32(ptr + 12, acc.5)
+    std.gpu.sync()
+    let maxv: f32 = -1.0e38
+    for w in 0u32..4u32 {
+        let h = std.gpu.ld_s_f32(sm + w * 4)
+        if std.gpu.ld_s_f32(sm + 16 + w * 4) > 0.0 && h > maxv { maxv = h }
+    }
+    let sum: f32 = 0.0
+    let o: f32 = 0.0
+    for w in 0u32..4u32 {
+        let s = std.gpu.ld_s_f32(sm + 16 + w * 4)
+        if s > 0.0 {
+            let z = weight(std.gpu.ld_s_f32(sm + w * 4) - maxv)
+            sum = std.gpu.fma_f32(s, z, sum)
+            o = std.gpu.fma_f32(std.gpu.ld_s_f32(sm + 32 + w * 512 + t * 4), z, o)
+        }
+    }
+    let inv = if sum > 0.0 { 1.0f32 / sum } else { 0.0f32 }
+    out[block.to_u64() * 128 + t.to_u64()] = pack(o * inv)
+}

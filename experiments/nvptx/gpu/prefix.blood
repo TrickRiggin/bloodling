@@ -1,0 +1,74 @@
+namespace lab
+
+// Mirrors Bloodling's one-prompt checkpoint layout. The target keeps a
+// 1,024-row sliding window, the draft keeps 2,048. Both keep 512 more
+// rows for suffix rewinds, plus one pinned message boundary. Full
+// attention keys/values already live at their absolute positions.
+pub const TAP_BYTES: u64 = 11*48*3*6656*4
+pub const TARGET_BYTES: u64 = 40*2560*4096
+pub const PREFIX_BYTES: u64 = TAP_BYTES + TARGET_BYTES + 5*4608*4096
+
+@device
+priv fn move_vector(dst: u64, src: u64) {
+    let x = std.gpu.ld_v4_u32(src)
+    std.gpu.st_v4_u32(dst,x.0,x.1,x.2,x.3)
+}
+
+@kernel("blood_prefix_fir", max_threads: 256)
+pub fn prefix_fir(cache: u64, ck: std.gpu.Ptr<u64>, cv: std.gpu.Ptr<u64>,
+                  ca: std.gpu.Ptr<u64>, cm: std.gpu.Ptr<u64>, slot: i32, save: u32) {
+    let visit = std.gpu.bid_x()
+    let k = std.gpu.bid_y()/3
+    let row = std.gpu.bid_y()%3
+    let width = if k < 2 { 256u32 } else { 576u32 }
+    let offset = if k < 2 { k*256 } else { 512+(k-2)*576 }
+    let v = visit.to_u64()
+    let p = if k == 0 { ck[v] } else if k == 1 { cv[v] } else if k == 2 { ca[v] } else { cm[v] }
+    let i = std.gpu.tid_x()
+    while i < width {
+        let state = p + (row*width+i).to_u64()*16
+        if slot < 0 {
+            std.gpu.st_v4_u32(state,0,0,0,0)
+        } else {
+            let dst = cache + ((((slot.to_u32()*48+visit)*3+row)*1664)+offset+i).to_u64()*16
+            if save != 0 { move_vector(dst,state) } else { move_vector(state,dst) }
+        }
+        i += 256
+    }
+}
+
+@kernel("blood_prefix_visit", max_threads: 128)
+pub fn prefix_visit(cache: u64, visit: u32, cursor: std.gpu.Ptr<u64>, cols: u32,
+                    proj: u64, wo: u64, red: u64) {
+    let end = (std.gpu.bid_y()+1)*64
+    let pos = cursor[0]+end.to_u64()
+    if pos > cursor[1] || pos+512 < cursor[1] { return }
+    let slot = ((pos/64)%9).to_u32()
+    let row = std.gpu.bid_z()
+    let m = end-3+row
+    let c = std.gpu.global_id_x()*4
+    let src = if c < 2048 { proj+(m*cols+6552+c).to_u64()*4 }
+              else if c < 4352 { wo+(m*2304+c-2048).to_u64()*4 }
+              else { red+(m*2304+c-4352).to_u64()*4 }
+    let dst = cache + (((slot*48+visit)*3+row)*6656+c).to_u64()*4
+    move_vector(dst,src)
+}
+
+@kernel("blood_prefix_kv", max_threads: 256)
+pub fn prefix_kv(cache: u64, keys: std.gpu.Ptr<u64>, values: std.gpu.Ptr<u64>, tags: u64,
+                 start: u64, load: u32, pinned: u32) {
+    let t = std.gpu.tid_x()
+    let v = std.gpu.bid_y().to_u64()
+    let p = start+std.gpu.bid_x().to_u64()
+    let row = p&2047
+    let window = if tags == 0 { 2048u64 } else { 1024u64 }
+    let stride = window+512
+    let slot = if pinned != 0 { stride+p%window } else { p%stride }
+    let state = (if t < 128 { keys[v] } else { values[v] }) + row*2048 + (t&127).to_u64()*16
+    let area = cache + TAP_BYTES + (if tags == 0 { TARGET_BYTES } else { 0u64 })
+    let dst = area + (v*(window+stride)+slot)*4096 + t.to_u64()*16
+    if load != 0 {
+        move_vector(state,dst)
+        if tags != 0 && t == 0 { std.gpu.st_g_u64(std.gpu.ld_g_u64(tags+v*8)+row*8,p) }
+    } else { move_vector(dst,state) }
+}

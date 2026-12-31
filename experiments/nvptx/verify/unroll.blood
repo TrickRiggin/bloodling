@@ -1,0 +1,50 @@
+namespace lab
+
+// Hold 8 columns in flight, matching nvcc's loop unroll. The remainder
+// retains the same index order, including the first value in a tie.
+@kernel("blood_eight", max_threads: 256)
+pub fn eight(scores: std.gpu.Ptr<f32>, vocab: u32, output: std.gpu.Ptr<i64>) {
+    let row = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x()
+    let base = row * vocab.to_u64()
+    let best: f32 = -1.0e38
+    let index = 0u32
+    let i = t
+    while i + 7 * 256 < vocab {
+        for k in 0u32..8u32 {
+            let j = i + k * 256
+            let v = scores[base + i.to_u64() + k.to_u64() * 256]
+            if v > best { best = v; index = j }
+        }
+        i += 8 * 256
+    }
+    while i < vocab {
+        let v = scores[base + i.to_u64()]
+        if v > best {
+            best = v
+            index = i
+        }
+        i += 256
+    }
+    let vptr = std.gpu.smem_base() + t * 4
+    let iptr = vptr + 1024
+    std.gpu.st_s_f32(vptr, best)
+    std.gpu.st_s_u32(iptr, index)
+    std.gpu.sync()
+    let stride = 128u32
+    while stride > 0 {
+        if t < stride {
+            let other = std.gpu.ld_s_f32(vptr + stride * 4)
+            let id = std.gpu.ld_s_u32(iptr + stride * 4)
+            if other > best || (other == best && id < index) {
+                best = other
+                index = id
+                std.gpu.st_s_f32(vptr, best)
+                std.gpu.st_s_u32(iptr, index)
+            }
+        }
+        std.gpu.sync()
+        stride = stride >> 1
+    }
+    if t == 0 { output[row] = index.to_i64() }
+}

@@ -1,0 +1,129 @@
+namespace lab
+
+// BF16 matrix-vector products. A warp walks a row of 2,304 weights
+// in nine 256-element slices, using the original order for each FMA.
+@device
+priv fn route2(w: u32, x: u32, acc: f32) -> f32 {
+    let a = std.gpu.fma_f32(std.f32.from_bits(w << 16), std.f32.from_bits(x << 16), acc)
+    std.gpu.fma_f32(std.f32.from_bits(w & 0xffff0000u32), std.f32.from_bits(x & 0xffff0000u32), a)
+}
+
+@kernel("blood_route_dot", max_threads: 128)
+pub fn route_dot(x: u64, w: u64, bias: std.gpu.Ptr<f32>, logits: std.gpu.Ptr<f32>, scores: std.gpu.Ptr<f32>) {
+    let id = std.gpu.global_id_x() >> 5
+    let e = id & 127
+    let lane = std.gpu.tid_x() & 31
+    let a = w + (e * 4608 + lane * 16).to_u64()
+    let b = x + ((id >> 7) * 4608 + lane * 16).to_u64()
+    let acc: f32 = 0.0
+    for i in 0u64..9u64 {
+        let wp = std.gpu.ld_v4_u32(a + i * 512)
+        let xp = std.gpu.ld_v4_u32(b + i * 512)
+        acc = route2(wp.0, xp.0, acc)
+        acc = route2(wp.1, xp.1, acc)
+        acc = route2(wp.2, xp.2, acc)
+        acc = route2(wp.3, xp.3, acc)
+    }
+    acc += std.gpu.shfl_xor_f32(acc, 16)
+    acc += std.gpu.shfl_xor_f32(acc, 8)
+    acc += std.gpu.shfl_xor_f32(acc, 4)
+    acc += std.gpu.shfl_xor_f32(acc, 2)
+    acc += std.gpu.shfl_xor_f32(acc, 1)
+    if lane == 0 {
+        let sig = 1.0f32 / (1.0 + route_exp(-acc))
+        logits[id.to_u64()] = sig
+        scores[id.to_u64()] = sig + bias[e.to_u64()]
+    }
+}
+
+@device
+pub fn route_exp(x: f32) -> f32 {
+    let z = std.gpu.fma_sat_f32(x, std.f32.from_bits(0x3bbb989du32), 0.5)
+    let bias = 12582913.0f32
+    let scaled = std.gpu.fma_rm_f32(z, 252.0, bias)
+    let hi = std.gpu.fma_f32(x, std.f32.from_bits(0x3fb8aa3bu32), 12583039.0 - scaled)
+    let lo = std.gpu.fma_f32(x, std.f32.from_bits(0x32a57060u32), hi)
+    std.gpu.ex2_f32(lo) * std.f32.from_bits(scaled.to_bits() << 23)
+}
+
+// Rank by biased score and then by increasing expert id. For ordinary
+// logits all 128 lanes can find their rank independently in parallel.
+@device
+priv fn ahead(s: f32, j: u32, v: f32, e: u32) -> u32 {
+    if s > v || (s == v && j < e) { 1u32 } else { 0u32 }
+}
+// Each warp nominates one expert. All threads read all four winners
+// before the next write. This takes two barriers per pick.
+@kernel("blood_route_pick", max_threads: 128)
+pub fn route_pick(logits: std.gpu.Ptr<f32>, scores: std.gpu.Ptr<f32>,
+                  ids: std.gpu.Ptr<u32>, weights: std.gpu.Ptr<f32>) {
+    let e = std.gpu.tid_x()
+    let base = std.gpu.bid_x().to_u64()
+    let sm = std.gpu.smem_base()
+    let value = scores[base * 128 + e.to_u64()]
+    // Preserve the baseline selection tree for NaNs and sentinel values.
+    let flag: u32 = if value > -1.0e38 { 0u32 } else { 1u32 }
+    let offset = 16u32
+    while offset > 0 {
+        flag |= std.gpu.shfl_xor_u32(flag, offset)
+        offset = offset >> 1
+    }
+    if (e & 31) == 0 { std.gpu.st_s_u32(sm + 64 + (e >> 5) * 4, flag) }
+    std.gpu.sync()
+    let bad = std.gpu.ld_s_u32(sm + 64) | std.gpu.ld_s_u32(sm + 68) |
+              std.gpu.ld_s_u32(sm + 72) | std.gpu.ld_s_u32(sm + 76)
+    if bad == 0 {
+        let rank = 0u32
+        for i in 0u32..128u32 {
+            rank += ahead(scores[base * 128 + i.to_u64()], i, value, e)
+        }
+        if rank < 8 {
+            std.gpu.st_s_f32(sm + rank * 4, logits[base * 128 + e.to_u64()])
+            std.gpu.st_s_u32(sm + 32 + rank * 4, e)
+        }
+        std.gpu.sync()
+        if e < 8 {
+            let total: f32 = 0.0
+            for i in 0u32..8u32 { total += std.gpu.ld_s_f32(sm + i * 4) }
+            ids[base * 8 + e.to_u64()] = std.gpu.ld_s_u32(sm + 32 + e * 4)
+            weights[base * 8 + e.to_u64()] = std.gpu.ld_s_f32(sm + e * 4) * (8.0 / (total + 1.0e-20))
+        }
+        return
+    }
+    let chosen = 0u32
+    let sel: f32 = 0.0
+    let sum: f32 = 0.0
+    for k in 0u32..8u32 {
+        let v = value
+        let id = e
+        let delta = 16u32
+        while delta > 0 {
+            let u = std.gpu.shfl_xor_f32(v, delta)
+            let j = std.gpu.shfl_xor_u32(id, delta)
+            if u > v || (u == v && j < id) { v = u; id = j }
+            delta = delta >> 1
+        }
+        if (e & 31) == 0 {
+            std.gpu.st_s_f32(sm + (e >> 5) * 8, v)
+            std.gpu.st_s_u32(sm + (e >> 5) * 8 + 4, id)
+        }
+        std.gpu.sync()
+        v = std.gpu.ld_s_f32(sm)
+        id = std.gpu.ld_s_u32(sm + 4)
+        for i in 1u32..4u32 {
+            let u = std.gpu.ld_s_f32(sm + i * 8)
+            let j = std.gpu.ld_s_u32(sm + i * 8 + 4)
+            if u > v || (u == v && j < id) { v = u; id = j }
+        }
+        std.gpu.sync()
+        if e == id { value = -1.0e38 }
+        let sig = logits[base * 128 + id.to_u64()]
+        sum += sig
+        if e == k { chosen = id; sel = sig }
+    }
+    if e < 8 {
+        let out = base * 8 + e.to_u64()
+        ids[out] = chosen
+        weights[out] = sel * (8.0 / (sum + 1.0e-20))
+    }
+}

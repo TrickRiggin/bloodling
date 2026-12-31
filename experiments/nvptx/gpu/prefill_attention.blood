@@ -1,0 +1,378 @@
+namespace lab
+
+// A block computes one head for 64 queries. A warp owns 16 queries and
+// streams 32 keys at a time, keeping the softmax state in registers.
+// Two 17,408-byte stages (K + V) overlap global reads with tensor ops.
+// For the distance bias, only 95 distinct offsets can occur per tile.
+@device
+priv fn stage_kv(k: u64, v: u64, sm: u32, first: u32, end: u32,
+                 head: u32, capacity: u32, full: u32) {
+    let t = std.gpu.tid_x()
+    let col = (t&15)*16
+    let rows = t >> 4
+    let mask = capacity-1
+    for pass in 0u32..4u32 {
+        let ki = rows+pass*8
+        let p = first+ki
+        let slot = if full != 0 { p } else if (capacity & mask) == 0 { p & mask } else { p % capacity }
+        let off = (slot*2048 + head*256 + col).to_u64()
+        let dest = sm + ki*272 + col
+        if p < end {
+            std.gpu.copy_async16(dest,k+off)
+            std.gpu.copy_async16(dest+8704,v+off)
+        } else {
+            store4_words(dest,(0,0,0,0))
+            store4_words(dest+8704,(0,0,0,0))
+        }
+    }
+    std.gpu.copy_commit()
+}
+
+@device
+priv fn get_q(q: std.gpu.Ptr<u32>, i: u64, row: u32, take: u32) -> (u32,u32,u32,u32) {
+    let a0 = if row < take { q[i] } else { 0u32 }
+    let a1 = if row+8 < take { q[i+12288] } else { 0u32 }
+    let a2 = if row < take { q[i+4] } else { 0u32 }
+    let a3 = if row+8 < take { q[i+12292] } else { 0u32 }
+    (a0,a1,a2,a3)
+}
+
+@device
+priv fn score_bias(x: f32, query: u32, key: u32, end: u32, full: u32,
+                   r: u32, table: u32, origin: u32) -> f32 {
+    if query >= end || key > query { return -1.0e38 }
+    let distance = query-key
+    let raw = x*0.08838834764831845
+    if distance >= 1024 {
+        if full != 0 { return raw }
+        return -1.0e38
+    }
+    let start = table+(distance-origin)*2
+    let z = 0.0f32
+    for j in 0u32..16u32 {
+        z = std.gpu.fma_f32(std.gpu.ld_s_f32(r+j*4),expand16(std.gpu.ld_s_u16(start+j*192)),z)
+    }
+    raw + std.gpu.round_bf16(z)
+}
+
+@device
+priv fn bias_fragment(sc: (f32,f32,f32,f32), query: u32, key: u32, end: u32, full: u32,
+                      r: u32, table: u32, origin: u32) -> (f32,f32,f32,f32) {
+    // Interior pairs use two relative queries for four distances.
+    // Only the causal and window edges need masking.
+    if query+8 < end && key+1 <= query && query-key < 1016 {
+        let start = table+(query-key-origin)*2
+        let a = 0.0f32
+        let b = 0.0f32
+        let c = 0.0f32
+        let d = 0.0f32
+        for j in 0u32..16u32 {
+            let ra = std.gpu.ld_s_f32(r+j*4)
+            let rb = std.gpu.ld_s_f32(r+544+j*4)
+            let p = start+j*192
+            a = std.gpu.fma_f32(ra,expand16(std.gpu.ld_s_u16(p)),a)
+            b = std.gpu.fma_f32(ra,expand16(std.gpu.ld_s_u16(p-2)),b)
+            c = std.gpu.fma_f32(rb,expand16(std.gpu.ld_s_u16(p+16)),c)
+            d = std.gpu.fma_f32(rb,expand16(std.gpu.ld_s_u16(p+14)),d)
+        }
+        let u = 0.08838834764831845f32
+        return (sc.0*u+std.gpu.round_bf16(a), sc.1*u+std.gpu.round_bf16(b),
+                sc.2*u+std.gpu.round_bf16(c), sc.3*u+std.gpu.round_bf16(d))
+    }
+    (score_bias(sc.0,query,key,end,full,r,table,origin),
+     score_bias(sc.1,query,key+1,end,full,r,table,origin),
+     score_bias(sc.2,query+8,key,end,full,r+544,table,origin),
+     score_bias(sc.3,query+8,key+1,end,full,r+544,table,origin))
+}
+
+@device
+priv fn larger(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@device
+priv fn peak4(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) -> f32 {
+    let p = larger(larger(larger(a,b),larger(c,d)),larger(larger(e,f),larger(g,h)))
+    p = larger(p,std.gpu.shfl_xor_f32(p,1))
+    larger(p,std.gpu.shfl_xor_f32(p,2))
+}
+
+@device
+priv fn probability(score: f32, peak: f32) -> f32 {
+    if score > -1.0e30 { weight(score-peak) } else { 0.0f32 }
+}
+
+@device
+priv fn pack_prob(a: f32, b: f32) -> u32 {
+    to_bits16(a).to_u32() | (to_bits16(b).to_u32() << 16)
+}
+
+@device
+priv fn normalize_tile(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32,
+                       peak: f32, mass: f32) -> (f32,f32,f32,u32,u32,u32,u32) {
+    let top = peak4(a,b,c,d,e,f,g,h)
+    let p = larger(top,peak)
+    let scale = if top <= peak || top <= -1.0e30 { 1.0f32 } else if mass > 0.0 { weight(peak-p) } else { 0.0f32 }
+    let w0 = probability(a,p)
+    let w1 = probability(b,p)
+    let w2 = probability(c,p)
+    let w3 = probability(d,p)
+    let w4 = probability(e,p)
+    let w5 = probability(f,p)
+    let w6 = probability(g,p)
+    let w7 = probability(h,p)
+    let sum = (w0+w1)+(w2+w3)+(w4+w5)+(w6+w7)
+    sum += std.gpu.shfl_xor_f32(sum,1)
+    sum += std.gpu.shfl_xor_f32(sum,2)
+    (p,std.gpu.fma_f32(mass,scale,sum),scale,
+     pack_prob(w0,w1),pack_prob(w2,w3),pack_prob(w4,w5),pack_prob(w6,w7))
+}
+
+@device
+priv fn update_pv(d: (f32,f32,f32,f32), a: (u32,u32,u32,u32), b: (u32,u32,u32,u32),
+                  scale: f32, scale2: f32, ptr: u32) -> (f32,f32,f32,f32) {
+    let v = std.gpu.matrix_load4_trans(ptr)
+    let x = std.gpu.mma_m16n8k16_bf16(a.0,a.1,a.2,a.3,v.0,v.1,
+                                      d.0*scale,d.1*scale,d.2*scale2,d.3*scale2)
+    std.gpu.mma_m16n8k16_bf16(b.0,b.1,b.2,b.3,v.2,v.3,x.0,x.1,x.2,x.3)
+}
+
+@device
+pub fn sink_scale(peak: f32, mass: f32, sink: f32) -> f32 {
+    if mass <= 0.0 { return 0.0 }
+    let p = larger(peak,sink)
+    let a = weight(peak-p)
+    // Round the product before adding. An FMA changes some BF16 outputs.
+    a / (weight(sink-p) + mass*a)
+}
+
+@device
+priv fn gated_pair(out: std.gpu.Ptr<u16>, p: std.gpu.Ptr<f32>, i: u64, j: u64,
+                    a: f32, b: f32, scale: f32) {
+    let gate0 = 1.0f32 / (1.0 + route_exp(-p[j]))
+    let gate1 = 1.0f32 / (1.0 + route_exp(-p[j+1]))
+    out[i] = to_bits16(std.gpu.round_bf16(a*scale)*gate0)
+    out[i+1] = to_bits16(std.gpu.round_bf16(b*scale)*gate1)
+}
+
+@kernel("blood_prompt_attention", max_threads: 128)
+pub fn prompt_attention(p: std.gpu.Ptr<f32>, rows: u32, cols: u32, full: u32,
+                        q: std.gpu.Ptr<u32>, r: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>,
+                        k: u64, v: u64, capacity: u32, pos: std.gpu.Ptr<u64>, out: std.gpu.Ptr<u16>) {
+    let h = std.gpu.bid_x()
+    let m0 = std.gpu.bid_y()*64
+    let take = if rows-m0 < 64 { rows-m0 } else { 64u32 }
+    let t = std.gpu.tid_x()
+    let warp = t >> 5
+    let lane = t & 31
+    let pair = lane & 3
+    let start = pos[0].to_u32()+m0
+    let end = start+take
+    if full != 0 && end > capacity { return }
+    let kb = if full == 0 && start >= 1023 { start-1023 } else { 0u32 }
+    let sm = std.gpu.smem_base()
+    let sr = sm + 34816
+    let table = sr + 4352
+    let row = warp*16+(lane>>2)
+    let query = start+row
+    let q0 = (((m0+row)*24+h)*64+pair).to_u64()
+    let qrel = sr+row*68
+    let kvh = h/3
+    stage_kv(k,v,sm,kb,end,kvh,capacity,full)
+    let q1 = get_q(q,q0+0,row,take)
+    let q2 = get_q(q,q0+8,row,take)
+    let q3 = get_q(q,q0+16,row,take)
+    let q4 = get_q(q,q0+24,row,take)
+    let q5 = get_q(q,q0+32,row,take)
+    let q6 = get_q(q,q0+40,row,take)
+    let q7 = get_q(q,q0+48,row,take)
+    let q8 = get_q(q,q0+56,row,take)
+    for j in 0u32..8u32 {
+        let qi = (t>>4)+j*8
+        let c = t&15
+        let x = if qi < take { r[(((m0+qi)*24+h)*16+c).to_u64()] } else { 0.0f32 }
+        std.gpu.st_s_f32(sr+qi*68+c*4,x)
+    }
+    let peak_a = -1.0e38f32
+    let peak_b = -1.0e38f32
+    let mass_a = 0.0f32
+    let mass_b = 0.0f32
+    let zero = (0.0f32,0.0f32,0.0f32,0.0f32)
+    let d0 = zero
+    let d1 = zero
+    let d2 = zero
+    let d3 = zero
+    let d4 = zero
+    let d5 = zero
+    let d6 = zero
+    let d7 = zero
+    let d8 = zero
+    let d9 = zero
+    let d10 = zero
+    let d11 = zero
+    let d12 = zero
+    let d13 = zero
+    let d14 = zero
+    let d15 = zero
+    let stage = 0u32
+    while kb < end {
+        if kb+32 < end { stage_kv(k,v,sm+(stage^17408),kb+32,end,kvh,capacity,full) }
+        let last = if kb+32 < end { kb+31 } else { end-1 }
+        let origin = if start > last { start-last } else { 0u32 }
+        if origin < 1024 {
+            for j in 0u32..4u32 {
+                let feature = warp+j*4
+                for part in 0u32..3u32 {
+                    let offset = lane+part*32
+                    let delta = origin+offset
+                    if delta < 1024 && delta < end-kb {
+                        let z = rel[(feature*1024+delta).to_u64()]
+                        std.gpu.st_s_u16(table+feature*192+offset*2,to_bits16(z))
+                    }
+                }
+            }
+        }
+        if kb+32 < end { std.gpu.copy_wait_one() } else { std.gpu.copy_wait() }
+        std.gpu.sync()
+        let ak = sm + stage + (lane&15)*272 + (lane>>4)*16
+        let s0 = zero
+        let s1 = zero
+        let s2 = zero
+        let s3 = zero
+        let ka0 = std.gpu.matrix_load4(ak+0)
+        let kb0 = std.gpu.matrix_load4(ak+4352)
+        s0 = mma_a(q1,ka0,s0)
+        s1 = mma_b(q1,ka0,s1)
+        s2 = mma_a(q1,kb0,s2)
+        s3 = mma_b(q1,kb0,s3)
+        let ka1 = std.gpu.matrix_load4(ak+32)
+        let kb1 = std.gpu.matrix_load4(ak+4384)
+        s0 = mma_a(q2,ka1,s0)
+        s1 = mma_b(q2,ka1,s1)
+        s2 = mma_a(q2,kb1,s2)
+        s3 = mma_b(q2,kb1,s3)
+        let ka2 = std.gpu.matrix_load4(ak+64)
+        let kb2 = std.gpu.matrix_load4(ak+4416)
+        s0 = mma_a(q3,ka2,s0)
+        s1 = mma_b(q3,ka2,s1)
+        s2 = mma_a(q3,kb2,s2)
+        s3 = mma_b(q3,kb2,s3)
+        let ka3 = std.gpu.matrix_load4(ak+96)
+        let kb3 = std.gpu.matrix_load4(ak+4448)
+        s0 = mma_a(q4,ka3,s0)
+        s1 = mma_b(q4,ka3,s1)
+        s2 = mma_a(q4,kb3,s2)
+        s3 = mma_b(q4,kb3,s3)
+        let ka4 = std.gpu.matrix_load4(ak+128)
+        let kb4 = std.gpu.matrix_load4(ak+4480)
+        s0 = mma_a(q5,ka4,s0)
+        s1 = mma_b(q5,ka4,s1)
+        s2 = mma_a(q5,kb4,s2)
+        s3 = mma_b(q5,kb4,s3)
+        let ka5 = std.gpu.matrix_load4(ak+160)
+        let kb5 = std.gpu.matrix_load4(ak+4512)
+        s0 = mma_a(q6,ka5,s0)
+        s1 = mma_b(q6,ka5,s1)
+        s2 = mma_a(q6,kb5,s2)
+        s3 = mma_b(q6,kb5,s3)
+        let ka6 = std.gpu.matrix_load4(ak+192)
+        let kb6 = std.gpu.matrix_load4(ak+4544)
+        s0 = mma_a(q7,ka6,s0)
+        s1 = mma_b(q7,ka6,s1)
+        s2 = mma_a(q7,kb6,s2)
+        s3 = mma_b(q7,kb6,s3)
+        let ka7 = std.gpu.matrix_load4(ak+224)
+        let kb7 = std.gpu.matrix_load4(ak+4576)
+        s0 = mma_a(q8,ka7,s0)
+        s1 = mma_b(q8,ka7,s1)
+        s2 = mma_a(q8,kb7,s2)
+        s3 = mma_b(q8,kb7,s3)
+        let key = kb+2*pair
+        if origin >= 1024 {
+            let u = 0.08838834764831845f32
+            s0 = (s0.0*u,s0.1*u,s0.2*u,s0.3*u)
+            s1 = (s1.0*u,s1.1*u,s1.2*u,s1.3*u)
+            s2 = (s2.0*u,s2.1*u,s2.2*u,s2.3*u)
+            s3 = (s3.0*u,s3.1*u,s3.2*u,s3.3*u)
+        } else {
+            s0 = bias_fragment(s0,query,key+0,end,full,qrel,table,origin)
+            s1 = bias_fragment(s1,query,key+8,end,full,qrel,table,origin)
+            s2 = bias_fragment(s2,query,key+16,end,full,qrel,table,origin)
+            s3 = bias_fragment(s3,query,key+24,end,full,qrel,table,origin)
+        }
+        let a = normalize_tile(s0.0,s0.1,s1.0,s1.1,s2.0,s2.1,s3.0,s3.1,peak_a,mass_a)
+        let b = normalize_tile(s0.2,s0.3,s1.2,s1.3,s2.2,s2.3,s3.2,s3.3,peak_b,mass_b)
+        peak_a = a.0
+        mass_a = a.1
+        peak_b = b.0
+        mass_b = b.1
+        let lo = (a.3,b.3,a.4,b.4)
+        let hi = (a.5,b.5,a.6,b.6)
+        let av = sm + stage + 8704 + lane*272
+        d0 = update_pv(d0,lo,hi,a.2,b.2,av+0)
+        d1 = update_pv(d1,lo,hi,a.2,b.2,av+16)
+        d2 = update_pv(d2,lo,hi,a.2,b.2,av+32)
+        d3 = update_pv(d3,lo,hi,a.2,b.2,av+48)
+        d4 = update_pv(d4,lo,hi,a.2,b.2,av+64)
+        d5 = update_pv(d5,lo,hi,a.2,b.2,av+80)
+        d6 = update_pv(d6,lo,hi,a.2,b.2,av+96)
+        d7 = update_pv(d7,lo,hi,a.2,b.2,av+112)
+        d8 = update_pv(d8,lo,hi,a.2,b.2,av+128)
+        d9 = update_pv(d9,lo,hi,a.2,b.2,av+144)
+        d10 = update_pv(d10,lo,hi,a.2,b.2,av+160)
+        d11 = update_pv(d11,lo,hi,a.2,b.2,av+176)
+        d12 = update_pv(d12,lo,hi,a.2,b.2,av+192)
+        d13 = update_pv(d13,lo,hi,a.2,b.2,av+208)
+        d14 = update_pv(d14,lo,hi,a.2,b.2,av+224)
+        d15 = update_pv(d15,lo,hi,a.2,b.2,av+240)
+        std.gpu.sync()
+        stage = stage^17408
+        kb += 32
+    }
+    if row+0 < take {
+        let m = m0+row+0
+        let pm = (m*cols).to_u64()
+        let scale = sink_scale(peak_a,mass_a,p[pm+6528+h.to_u64()])
+        let dst = ((m*24+h)*128+pair*2).to_u64()
+        let gate = pm+3072+(h*128+pair*2).to_u64()
+        gated_pair(out,p,dst+0,gate+0,d0.0,d0.1,scale)
+        gated_pair(out,p,dst+8,gate+8,d1.0,d1.1,scale)
+        gated_pair(out,p,dst+16,gate+16,d2.0,d2.1,scale)
+        gated_pair(out,p,dst+24,gate+24,d3.0,d3.1,scale)
+        gated_pair(out,p,dst+32,gate+32,d4.0,d4.1,scale)
+        gated_pair(out,p,dst+40,gate+40,d5.0,d5.1,scale)
+        gated_pair(out,p,dst+48,gate+48,d6.0,d6.1,scale)
+        gated_pair(out,p,dst+56,gate+56,d7.0,d7.1,scale)
+        gated_pair(out,p,dst+64,gate+64,d8.0,d8.1,scale)
+        gated_pair(out,p,dst+72,gate+72,d9.0,d9.1,scale)
+        gated_pair(out,p,dst+80,gate+80,d10.0,d10.1,scale)
+        gated_pair(out,p,dst+88,gate+88,d11.0,d11.1,scale)
+        gated_pair(out,p,dst+96,gate+96,d12.0,d12.1,scale)
+        gated_pair(out,p,dst+104,gate+104,d13.0,d13.1,scale)
+        gated_pair(out,p,dst+112,gate+112,d14.0,d14.1,scale)
+        gated_pair(out,p,dst+120,gate+120,d15.0,d15.1,scale)
+    }
+    if row+8 < take {
+        let m = m0+row+8
+        let pm = (m*cols).to_u64()
+        let scale = sink_scale(peak_b,mass_b,p[pm+6528+h.to_u64()])
+        let dst = ((m*24+h)*128+pair*2).to_u64()
+        let gate = pm+3072+(h*128+pair*2).to_u64()
+        gated_pair(out,p,dst+0,gate+0,d0.2,d0.3,scale)
+        gated_pair(out,p,dst+8,gate+8,d1.2,d1.3,scale)
+        gated_pair(out,p,dst+16,gate+16,d2.2,d2.3,scale)
+        gated_pair(out,p,dst+24,gate+24,d3.2,d3.3,scale)
+        gated_pair(out,p,dst+32,gate+32,d4.2,d4.3,scale)
+        gated_pair(out,p,dst+40,gate+40,d5.2,d5.3,scale)
+        gated_pair(out,p,dst+48,gate+48,d6.2,d6.3,scale)
+        gated_pair(out,p,dst+56,gate+56,d7.2,d7.3,scale)
+        gated_pair(out,p,dst+64,gate+64,d8.2,d8.3,scale)
+        gated_pair(out,p,dst+72,gate+72,d9.2,d9.3,scale)
+        gated_pair(out,p,dst+80,gate+80,d10.2,d10.3,scale)
+        gated_pair(out,p,dst+88,gate+88,d11.2,d11.3,scale)
+        gated_pair(out,p,dst+96,gate+96,d12.2,d12.3,scale)
+        gated_pair(out,p,dst+104,gate+104,d13.2,d13.3,scale)
+        gated_pair(out,p,dst+112,gate+112,d14.2,d14.3,scale)
+        gated_pair(out,p,dst+120,gate+120,d15.2,d15.3,scale)
+    }
+}

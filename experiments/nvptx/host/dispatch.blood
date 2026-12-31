@@ -1,0 +1,223 @@
+namespace lab
+
+// Reuse one scratch allocation across launches in the same stream.
+// Capture resolves all device pointers before the first timed replay.
+// This layout is for Inkling 2 Mini (2,304 hidden channels, 24 heads,
+// 128 experts, top 8, <=1,024 prefill rows or <=8 verification rows).
+@derive(Copy)
+pub struct Native { pub device: std.gpu.Device, pub stream: u64, pub scratch: u64, pub record: u32, pub width: u64, pub cursor: u64 }
+
+pub fn cfg(g: Native, x: u32, y: u32, threads: u32, bytes: u32) -> std.gpu.Launch {
+    std.gpu.Launch { grid: x, grid_y: y, block: threads, smem: bytes, stream: g.stream }
+}
+
+pub fn ng_graph_destroy(exec: u64) -> i32 fails { std.gpu.Error } {
+    let d = std.gpu.open()?
+    defer d.close()
+    d.graph_destroy(exec)?
+    0
+}
+
+pub fn ng_embed_norm(g: Native, tok: u64, m: i32, table: u64, norm: u64, out: u64) -> i32 fails { std.gpu.Error } {
+    embed.launch(at<u64>(tok), at<u16>(table), at<f32>(norm), at<f32>(out), cfg(g, m.to_u32(), 1, 256, 32))?
+    0
+}
+
+pub fn ng_mix(g: Native, blocks: u64, nb: i32, base: u64, update: u64, partial: u64,
+              queries: u64, nq: i32, norm: u64, y: u64, z: u64, tap: u64, stride: i64, m: i32)
+              -> i32 fails { std.gpu.Error } {
+    let launch = cfg(g, m.to_u32(), nq.to_u32(), 192, 336)
+    let b = at<u64>(blocks)
+    if nb == 0 { mix0.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else if nb == 1 { mix1.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else if nb == 2 { mix2.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else if nb == 3 { mix3.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else if nb == 4 { mix4.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else if nb == 5 { mix5.launch(b, base, update, partial, queries, norm, y, z, tap, stride, m.to_u32(), launch)? }
+    else { return -1 }
+    0
+}
+
+pub fn ng_message_gates(g: Native, h: u64, shared: i32, msg: u64, count: i32, m: i32, w: u64, f: u64,
+                        a: u64, nw: u64, y: u64, z: u64) -> i32 fails { std.gpu.Error } {
+    if count < 1 || count > 3 { return -1 }
+    let n = count.to_u32()
+    let rows = m.to_u32()
+    let cat = g.scratch
+    if m > 8 {
+        let low = cat + 3*1024*4608*2
+        let gated = low + 3*1024*64*4
+        join_prompt.launch(at<f32>(h),shared.to_u32(),at<f32>(msg),rows,at<u16>(cat),cfg(g,rows,n,256,64))?
+        prompt_down.launch(cat,w,rows,at<f32>(low),cfg(g,4*n,(rows+31)/32,128,26112))?
+        prompt_apply.launch(at<f32>(h),shared.to_u32(),at<f32>(msg),low,rows,f,a,at<f32>(gated),
+                            cfg(g,72*n,(rows+63)/64,256,34816))?
+        gate_norm.launch(at<f32>(gated),rows,at<f32>(nw),y,z,cfg(g,rows,n,256,32))?
+        return 0
+    }
+    let low = cat + 24 * 4608 * 4
+    let gated = low + 24 * 64 * 4
+    join_hidden.launch(at<f32>(h), shared.to_u32(), at<f32>(msg), rows, at<f32>(cat), cfg(g, rows, n, 256, 64))?
+    gate_down.launch(cat, w, rows, at<f32>(low), cfg(g, 16*rows, n, 128, 0))?
+    gate_apply.launch(at<f32>(h), shared.to_u32(), at<f32>(msg), at<u64>(low), rows, at<u64>(f),
+                      at<u64>(a), at<f32>(gated), cfg(g, 288, n, 256, 0))?
+    gate_norm.launch(at<f32>(gated), rows, at<f32>(nw), y, z, cfg(g, rows, n, 256, 32))?
+    0
+}
+
+pub fn ng_proj(g: Native, x: u64, m: i32, w: u64, sc: u64, n: i32, seg: u64, ns: i32, out: u64)
+               -> i32 fails { std.gpu.Error } {
+    if sc == 0 { return -1 }
+    if m >= 512 {
+        prompt_proj64.launch(x,m.to_u32(),w,at<f32>(sc),n.to_u32(),at<u32>(seg),ns.to_u32(),
+                             at<f32>(out),cfg(g,(n.to_u32()+63)/64,(m.to_u32()+63)/64,256,18432))?
+        return 0
+    }
+    if m > 8 {
+        prompt_proj.launch(x,m.to_u32(),w,at<f32>(sc),n.to_u32(),at<u32>(seg),ns.to_u32(),
+                           at<f32>(out),cfg(g,(n.to_u32()+63)/64,(m.to_u32()+31)/32,256,13824))?
+        return 0
+    }
+    projection.launch(x, m.to_u32(), w, at<f32>(sc), n.to_u32(), at<u32>(seg), ns.to_u32(),
+                      at<f32>(out), cfg(g, (n.to_u32()+15)/16, 1, 192, 3072))?
+    0
+}
+
+pub fn ng_attn_decode(g: Native, p: u64, m: i32, width: i32, is_full: i32, qs: u64, rs: u64, rel: u64,
+                      wk: u64, wv: u64, ks: u64, vs: u64, k: u64, v: u64, tags: u64,
+                      capacity: i32, pos: u64, _tmp: u64, _bytes: u64, out: u64) -> i32 fails { std.gpu.Error } {
+    let rows = m.to_u32()
+    let full = is_full.to_u32()
+    let cols = width.to_u32()
+    let cap = capacity.to_u32()
+    let q = g.scratch
+    if m > 8 {
+        let bias = q + 24*1024*128*2
+        prompt_kv.launch(at<f32>(p),rows,cols,full,at<f32>(wk),at<f32>(wv),at<f32>(ks),at<f32>(vs),
+                         at<u16>(k),at<u16>(v),at<u64>(tags),cap,at<u64>(pos),cfg(g,8,rows,128,32))?
+        prompt_kv_state.launch(at<f32>(p),rows,cols,at<f32>(ks),at<f32>(vs),g.cursor,cfg(g,8,1,128,0))?
+        prompt_query.launch(at<f32>(p),cols,full,at<f32>(qs),at<f32>(rs),at<u64>(pos),
+                            at<u16>(q),at<f32>(bias),cfg(g,24,rows,160,16))?
+        prompt_attention.launch(at<f32>(p),rows,cols,full,at<u32>(q),at<f32>(bias),at<f32>(rel),
+                                k,v,cap,at<u64>(pos),at<u16>(out),cfg(g,24,(rows+63)/64,128,42240))?
+        return 0
+    }
+    let bias = q + 24*8*128*4
+    let parts = bias + 24*8*1024*4
+    let ms = parts + 24*8*8*128*4
+    kv.launch(at<f32>(p), rows, cols, full, at<f32>(wk), at<f32>(wv), at<f32>(ks), at<f32>(vs),
+              at<u16>(k), at<u16>(v), at<u64>(tags), cap, at<u64>(pos), g.record, cfg(g, 8, 1, 128*rows, 32*rows))?
+    prepare_query.launch(at<f32>(p), cols, full, at<f32>(qs), at<f32>(rs), at<f32>(rel), at<u64>(pos),
+                         at<f32>(q), at<f32>(bias), cfg(g, 24, rows, 256, 80))?
+    if full != 0 {
+        full_attention.launch(at<f32>(q), at<f32>(bias), at<u64>(k), at<u64>(v), at<u64>(tags), cap, full, at<u64>(pos),
+                      at<f32>(parts), at<f32>(ms), cfg(g, 8*rows, 24, 128, 2080))?
+    } else {
+        if cap > 2048 { return -1 }
+        ring_attention.launch(at<f32>(q), at<f32>(bias), at<u64>(k), at<u64>(v), at<u64>(tags), cap, full, at<u64>(pos),
+                      at<f32>(parts), at<f32>(ms), cfg(g, 8*rows, 24, 128, 2080))?
+    }
+    combine.launch(at<f32>(p), cols, at<f32>(parts), at<f32>(ms), at<u16>(out), cfg(g, 24, rows, 128, 0))?
+    0
+}
+
+pub fn ng_proj_conv(g: Native, x: u64, m: i32, w: u64, sc: u64, cw: u64, state: u64, y: u64)
+                    -> i32 fails { std.gpu.Error } {
+    if sc == 0 { return -1 }
+    if m > 8 {
+        let rows = m.to_u32()
+        let tmp = at<f32>(g.scratch+PROMPT_WO)
+        if m >= 512 {
+            prompt_out64.launch(x,rows,w,at<f32>(sc),tmp,cfg(g,36,(rows+63)/64,256,18432))?
+        } else {
+            prompt_out.launch(x,rows,w,at<f32>(sc),tmp,cfg(g,36,(rows+31)/32,256,13824))?
+        }
+        prompt_conv.launch(tmp,cw,at<f32>(state),at<f32>(y),cfg(g,9,rows,256,0))?
+        prompt_state.launch(tmp,rows,at<f32>(state),g.cursor,cfg(g,9,1,256,0))?
+        return 0
+    }
+    proj_conv.launch(x, m.to_u32(), w, at<f32>(sc), cw, at<f32>(state), g.record, at<f32>(y), cfg(g, 144, 1, 256, 4096))?
+    0
+}
+
+pub fn ng_router(g: Native, x: u64, m: i32, w: u64, b: u64, ids: u64, wt: u64)
+                 -> i32 fails { std.gpu.Error } {
+    let logits = at<f32>(g.scratch)
+    if m > 8 {
+        let scores = at<f32>(g.scratch + 1024*128*4)
+        prompt_route.launch(x,w,m.to_u32(),at<f32>(b),logits,scores,cfg(g,8,(m.to_u32()+31)/32,128,26112))?
+        route_pick.launch(logits,scores,at<u32>(ids),at<f32>(wt),cfg(g,m.to_u32(),1,128,80))?
+        return 0
+    }
+    let scores = at<f32>(g.scratch + 4096)
+    route_dot.launch(x, w, at<f32>(b), logits, scores, cfg(g, 32*m.to_u32(), 1, 128, 0))?
+    route_pick.launch(logits, scores, at<u32>(ids), at<f32>(wt), cfg(g, m.to_u32(), 1, 128, 80))?
+    0
+}
+
+pub fn ng_moe(g: Native, x: u64, m: i32, idx: u64, wts: u64, wa: u64, sa: u64, fa: u64,
+              wb: u64, sb: u64, fb: u64, fmt: i32, conv: u64, state: u64, act: u64, out: u64)
+              -> i32 fails { std.gpu.Error } {
+    let ids = at<u32>(idx)
+    let rows = m.to_u32()
+    let slots = at<u32>(g.scratch)
+    if m > 8 {
+        let tiles = 128 + rows*8/(if m <= 256 { 32u32 } else { 64u32 })
+        let buf = g.scratch + 65536
+        let tmp = at<u16>(buf)
+        let red = at<f32>(g.scratch+PROMPT_RED)
+        let launch = cfg(g,36,tiles,256,if m <= 256 { 26368u32 } else { 18688u32 })
+        prompt_groups.launch(ids,rows,slots,cfg(g,1,1,256,528))?
+        if fmt == 0 && m <= 256 {
+            prompt_up4_short.launch(x,slots,wa,sa,at<f32>(fa),at<u16>(act),launch)?
+            prompt_down4_short.launch(act,slots,wb,sb,at<f32>(fb),tmp,launch)?
+        } else if fmt == 1 && m <= 256 {
+            prompt_up8_short.launch(x,slots,wa,sa,at<f32>(fa),at<u16>(act),launch)?
+            prompt_down8_short.launch(act,slots,wb,sb,at<f32>(fb),tmp,launch)?
+        } else if fmt == 0 {
+            prompt_up4.launch(x,slots,wa,sa,at<f32>(fa),at<u16>(act),launch)?
+            prompt_down4.launch(act,slots,wb,sb,at<f32>(fb),tmp,launch)?
+        } else if fmt == 1 {
+            prompt_up8.launch(x,slots,wa,sa,at<f32>(fa),at<u16>(act),launch)?
+            prompt_down8.launch(act,slots,wb,sb,at<f32>(fb),tmp,launch)?
+        } else { return -1 }
+        prompt_sum.launch(tmp,at<f32>(wts),red,cfg(g,9,rows,256,0))?
+        prompt_conv.launch(red,conv,at<f32>(state),at<f32>(out),cfg(g,9,rows,256,0))?
+        prompt_state.launch(red,rows,at<f32>(state),g.cursor,cfg(g,9,1,256,0))?
+        return 0
+    }
+    let tmp = at<u16>(g.scratch + 16384)
+    let a = cfg(g, rows*8*144, 1, 576, 18*512)
+    let b = cfg(g, rows*8*144, 1, 288, 9*512)
+    if rows == 1 {
+        if fmt == 0 {
+            up4_single.launch(x, ids, slots, wa, sa, at<f32>(fa), at<u16>(act), a)?
+            down4_single.launch(act, ids, slots, wb, sb, at<f32>(fb), tmp, b)?
+        } else if fmt == 1 {
+            up8_single.launch(x, ids, slots, wa, sa, at<f32>(fa), at<u16>(act), a)?
+            down8_single.launch(act, ids, slots, wb, sb, at<f32>(fb), tmp, b)?
+        } else { return -1 }
+    } else {
+        groups.launch(ids, rows, slots, cfg(g, rows, 1, 256, 0))?
+        if fmt == 0 {
+            up4.launch(x, ids, slots, wa, sa, at<f32>(fa), at<u16>(act), a)?
+            down4.launch(act, ids, slots, wb, sb, at<f32>(fb), tmp, b)?
+        } else if fmt == 1 {
+            up8.launch(x, ids, slots, wa, sa, at<f32>(fa), at<u16>(act), a)?
+            down8.launch(act, ids, slots, wb, sb, at<f32>(fb), tmp, b)?
+        } else { return -1 }
+    }
+    sum_conv.launch(tmp, rows, at<f32>(wts), conv, at<f32>(state), g.record, at<f32>(out), cfg(g, 36, 1, 64, 0))?
+    0
+}
+
+pub fn ng_head(g: Native, x: u64, m: i32, w: u64, sc: u64, n: i32, out: u64)
+               -> i32 fails { std.gpu.Error } {
+    if sc == 0 { return -1 }
+    target.launch(x, m.to_u32(), w, at<f32>(sc), n.to_u32(), at<f32>(out), cfg(g, (n.to_u32()+15)/16, 1, 192, 3072))?
+    0
+}
+pub fn ng_argmax(g: Native, scores: u64, m: i32, n: i32, out: u64) -> i32 fails { std.gpu.Error } {
+    stripes.launch(at<f32>(scores), n.to_u32(), g.scratch, cfg(g, 256*m.to_u32(), 1, 256, 64))?
+    merge.launch(g.scratch, out, cfg(g, m.to_u32(), 1, 256, 64))?
+    0
+}

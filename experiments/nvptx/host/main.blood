@@ -1,0 +1,89 @@
+namespace lab
+
+// One identical host loop for both implementations. No speculative
+// decoding, prefix reuse, sampling, or chunked prefill in this test.
+priv fn size(value: str) -> u64 fails { ParseError } {
+    let n = std.num.parse_i64(value) catch { _ => fail ParseError { msg: "invalid integer $value" } }
+    if n < 1 { fail ParseError { msg: "expected positive count" } }
+    n.to_u64()
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError, std.gpu.Error, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 5 {
+            fail ParseError { msg: "usage: runner MODEL OUTPUT_TOKENS ROUNDS AUDIT_DIR_OR_DASH PROMPT..." }
+        }
+        let count = size(args[1])?
+        let rounds = size(args[2])?
+        let audit = args[3] != "-"
+        let tok = load_tokenizer(args[0])?
+        let prompts: Vec<Vec<i64>> = []
+        let max_n = 0u64
+        for i in 4u64..args.len() {
+            let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: args[i].clone(), name: "", reasoning_content: "" }]
+            let ids = render_chat_prompt(tok, msgs, "none")
+            if ids.len() == 0 { fail ParseError { msg: "empty prompt" } }
+            if ids.len() > max_n { max_n = ids.len() }
+            prompts.push(ids)
+        }
+        if max_n > 2147483647 || count > 2147483647 - max_n { fail ParseError { msg: "context too large" } }
+        let g = open_backend()?
+        let start = std.perf.now_ns()
+        let w = provide { std.os.Libc } { load_inkling_weights(args[0], true)? }
+        let loaded = std.perf.now_ns() - start
+        let plan = build_visit_plan()
+        let st = create_kv_state((max_n + count).to_i32())?
+        let b = create_work_bufs(1, plan)?
+        let graph = record_step(g, w, st, b, plan)?
+        std.sys.Stdio.write_out("load_ns=$loaded bytes=${w.total_vram_bytes} visits=${plan.len()}\n")?
+        for r in 0u64..rounds {
+            for i in 0u64..prompts.len() {
+                let prompt = prompts[i]
+                let n = prompt.len()
+                reset_kv_state(st)?
+                let output: Vec<i64> = []
+                let t0 = std.perf.now_ns()
+                let first = t0
+                let next = 0i64
+                for j in 0u64..(n+count-1) {
+                    let input = if j < n { prompt[j] } else { next }
+                    next = replay(g, b, graph, input, j.to_i64())?
+                    if next < 0 || next >= UNPADDED_VOCAB.to_i64() {
+                        fail LoadError { msg: "invalid next token $next at position $j" }
+                    }
+                    if j + 1 == n { first = std.perf.now_ns() }
+                    if audit {
+                        let scores = download_logits(g, b)?
+                        let bytes: Vec<u8> = Vec.filled(scores.len() * 4, 0)
+                        for k in 0u64..scores.len() {
+                            let bits = scores[k].to_bits()
+                            if (bits & 0x7f800000u32) == 0x7f800000u32 {
+                                fail LoadError { msg: "non-finite score at position $j index $k" }
+                            }
+                            bytes[k*4] = (bits & 255).to_u8()
+                            bytes[k*4+1] = ((bits >> 8) & 255).to_u8()
+                            bytes[k*4+2] = ((bits >> 16) & 255).to_u8()
+                            bytes[k*4+3] = (bits >> 24).to_u8()
+                        }
+                        std.sys.Fs.write("${args[3]}/$r-$i-$j.f32", bytes)?
+                    }
+                    if j + 1 >= n {
+                        output.push(next)
+                        if next == TOK_END_SAMPLING || next == TOK_ENDOFTEXT { break }
+                    }
+                }
+                let elapsed = std.perf.now_ns() - first
+                let id = ""
+                for t in output { id.push("$t,") }
+                std.sys.Stdio.write_out("step $r $i $n ${output.len()} ${first-t0} $elapsed $id\n")?
+            }
+        }
+        release_graph(g, graph)?
+        free_work_bufs(b)?
+        free_kv_state(st)?
+        free_weights(w)?
+        close_backend(g)?
+        0
+    }
+}

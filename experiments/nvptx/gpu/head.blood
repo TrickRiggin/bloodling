@@ -1,0 +1,124 @@
+namespace lab
+
+// Only std.gpu calls. The three extra operations use LLVM NVVM intrinsics.
+@device
+pub fn pair_dot(a: u32, b: u32, x: u32, y: u32,
+                 acc: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    std.gpu.mma_m16n8k16_bf16(std.gpu.e4m3x2_to_bf16x2(a.to_u16()), std.gpu.e4m3x2_to_bf16x2(b.to_u16()),
+        std.gpu.e4m3x2_to_bf16x2((a >> 16).to_u16()), std.gpu.e4m3x2_to_bf16x2((b >> 16).to_u16()),
+        x, y, acc.0, acc.1, acc.2, acc.3)
+}
+
+// Soft cap of a BF16-rounded logit. Small arguments use an odd
+// polynomial. Farther out use (1 - 2/(1 + exp(2*abs(x)))). The two
+// regions and FMA rounding are checked on every BF16 bit pattern.
+@device
+pub fn limited(dot: f32, cap: f32) -> f32 {
+    let x = dot / cap
+    let mag = std.f32.from_bits(x.to_bits() & 0x7fffffffu32)
+    let a = std.gpu.ex2_f32(mag * std.f32.from_bits(0x4038aa3bu32))
+    let b = std.gpu.fma_f32(std.gpu.rcp_f32(1.0 + a), -2.0, 1.0)
+    let sat = if mag >= std.f32.from_bits(0x41102cb4u32) { 1.0f32 } else { b }
+    let large = std.f32.from_bits(sat.to_bits() | (x.to_bits() & 0x80000000u32))
+    let xx = x * x
+    let p = std.gpu.fma_f32(xx, std.f32.from_bits(0x3c80f082u32), std.f32.from_bits(0xbd563caeu32))
+    let q = std.gpu.fma_f32(p, xx, std.f32.from_bits(0x3e085941u32))
+    let r = std.gpu.fma_f32(q, xx, std.f32.from_bits(0xbeaaa9edu32))
+    let small = std.gpu.fma_f32(std.gpu.fma_f32(r, xx, 0.0), x, x)
+    (if mag >= 0.6 { large } else { small }) * cap
+}
+
+@kernel("blood_head_raw", max_threads: 192)
+pub fn raw(x: u64, rows: u32, weights: u64, scales: std.gpu.Ptr<f32>,
+           vocab: u32, output: std.gpu.Ptr<f32>) {
+    project(x, rows, weights, scales, vocab, output, false)
+}
+
+@kernel("blood_head", max_threads: 192)
+pub fn target(x: u64, rows: u32, weights: u64, scales: std.gpu.Ptr<f32>,
+              vocab: u32, output: std.gpu.Ptr<f32>) {
+    project(x, rows, weights, scales, vocab, output, true)
+}
+
+// 6 warps x 384 input columns. Each block covers 16 vocabulary entries
+// and up to eight inputs. Padded lanes load row zero and never store it.
+@device
+priv fn project(x: u64, rows: u32, weights: u64, scales: std.gpu.Ptr<f32>,
+           vocab: u32, output: std.gpu.Ptr<f32>, cap: bool) {
+    let tid = std.gpu.tid_x()
+    let base = std.gpu.bid_x() * 16
+    let acc = fragment(x, rows, weights, 2304, vocab, 6, true)
+    let buf = std.gpu.smem_base()
+    put_tile(buf, acc)
+    std.gpu.sync()
+    let m = tid & 7
+    let col = base + (tid >> 3)
+    if tid < 128 && m < rows && col < vocab {
+        let sum: f32 = 0.0
+        for w in 0u32..6u32 {
+            sum += std.gpu.ld_s_f32(buf + w * 512 + tid * 4)
+        }
+        let v = col.to_u64()
+        let dot = std.gpu.round_bf16(sum * scales[v])
+        output[m.to_u64() * vocab.to_u64() + v] = if cap { limited(dot, 30.0) } else { dot }
+    }
+}
+
+// The warp partition and order of accumulation determine rounding.
+// Target projections assign three consecutive 128-column chunks to a
+// warp. Draft layers interleave the chunks across six or eight warps.
+@device
+pub fn fragment(x: u64, rows: u32, weights: u64, width: u32, cols: u32, warps: u32, contiguous: bool)
+    -> (f32, f32, f32, f32) {
+    let tid = std.gpu.tid_x()
+    let warp = tid >> 5
+    let g = (tid >> 2) & 7
+    let t = tid & 3
+    let ra = std.gpu.bid_x() * 16 + g
+    let rb = ra + 8
+    let a = weights + (if ra < cols { ra } else { 0u32 }).to_u64() * width.to_u64()
+    let b = weights + (if rb < cols { rb } else { 0u32 }).to_u64() * width.to_u64()
+    let input = x + (if g < rows { g } else { 0u32 }).to_u64() * width.to_u64() * 2
+    let acc: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    if contiguous {
+        for i in 0u32..6u32 {
+            let off = (warp * 384 + t * 32 + (i >> 1) * 128 + (i & 1) * 16).to_u64()
+            acc = piece(a, b, input, off, acc)
+        }
+    } else {
+        let chunk = warp
+        while chunk < (width >> 7) {
+            let off = (chunk * 128 + t * 32).to_u64()
+            acc = piece(a, b, input, off, acc)
+            acc = piece(a, b, input, off + 16, acc)
+            chunk += warps
+        }
+    }
+    acc
+}
+
+@device
+priv fn piece(a: u64, b: u64, input: u64, off: u64, start: (f32, f32, f32, f32))
+    -> (f32, f32, f32, f32) {
+    let acc = start
+    let wa = std.gpu.ld_v4_u32(a + off)
+    let wb = std.gpu.ld_v4_u32(b + off)
+    let lo = std.gpu.ld_v4_u32(input + off * 2)
+    let hi = std.gpu.ld_v4_u32(input + off * 2 + 16)
+    acc = pair_dot(wa.0, wb.0, lo.0, lo.1, acc)
+    acc = pair_dot(wa.1, wb.1, lo.2, lo.3, acc)
+    acc = pair_dot(wa.2, wb.2, hi.0, hi.1, acc)
+    acc = pair_dot(wa.3, wb.3, hi.2, hi.3, acc)
+    acc
+}
+
+@device
+pub fn put_tile(buf: u32, acc: (f32, f32, f32, f32)) {
+    let tid = std.gpu.tid_x()
+    let warp = tid >> 5
+    let ptr = buf + warp * 512 + (tid & 31) * 8
+    std.gpu.st_s_f32(ptr, acc.0)
+    std.gpu.st_s_f32(ptr + 4, acc.1)
+    std.gpu.st_s_f32(ptr + 256, acc.2)
+    std.gpu.st_s_f32(ptr + 260, acc.3)
+}

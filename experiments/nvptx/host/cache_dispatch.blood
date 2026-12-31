@@ -1,0 +1,47 @@
+namespace lab
+
+// Lifetime matters here. Prompt checkpoints need both the unfiltered
+// attention projection and the expert sum after all intervening kernels.
+// Keep the projection above the largest gate buffer (57,409,536 bytes).
+pub const PROMPT_WO: u64 = 55*1024*1024
+pub const PROMPT_RED: u64 = 65536 + 8192*2304*2
+
+pub fn ng_prefix_fir(g: Native, cache: u64, ck: u64, cv: u64, ca: u64, cm: u64,
+                     end: i64, kind: i32, save: i32) -> i32 fails { std.gpu.Error } {
+    if end < 0 || (end != 0 && cache == 0) || kind < 0 || kind > 2 || (kind != 1 && end%64 != 0) { return -1 }
+    let slot = if end == 0 { -1i32 } else if kind != 0 { 8+kind } else { ((end/64)%9).to_i32() }
+    prefix_fir.launch(cache,at<u64>(ck),at<u64>(cv),at<u64>(ca),at<u64>(cm),slot,save.to_u32(),cfg(g,48,12,256,0))?
+    0
+}
+
+pub fn ng_prefix_visit(g: Native, cache: u64, visit: i32, cursor: u64, m: i32, proj: u64, cols: i32)
+                       -> i32 fails { std.gpu.Error } {
+    if cache == 0 || visit < 0 || visit >= 48 || m < 64 || m > 1024 { return -1 }
+    let dims = std.gpu.Launch { grid: 13, grid_y: m.to_u32()/64, grid_z: 3, block: 128, stream: g.stream }
+    prefix_visit.launch(cache,visit.to_u32(),at<u64>(cursor),cols.to_u32(),proj,
+                        g.scratch+PROMPT_WO,g.scratch+PROMPT_RED,dims)?
+    0
+}
+
+pub fn ng_prefix_kv(g: Native, cache: u64, keys: u64, values: u64, tags: u64, start: i64,
+                    count: i32, load: i32, pinned: i32) -> i32 fails { std.gpu.Error } {
+    let window = if tags == 0 { 2048i32 } else { 1024i32 }
+    let rewind = if pinned != 0 { 0i32 } else { 512i32 }
+    if cache == 0 || start < 0 || count <= 0 || count > 2048 || count > window+rewind { return -1 }
+    let layers = if tags == 0 { 5u32 } else { 40u32 }
+    prefix_kv.launch(cache,at<u64>(keys),at<u64>(values),tags,start.to_u64(),load.to_u32(),pinned.to_u32(),
+                     cfg(g,count.to_u32(),layers,256,0))?
+    0
+}
+
+pub fn ng_upload_i64(g: Native, ptr: u64, data: [i64], n: i64) -> i32 fails { std.gpu.Error } {
+    if data.len() < n.to_u64() { return -1 }
+    g.device.copy_h2d<i64>(view<i64>(ptr,n.to_u64()),data[0..n.to_u64()],g.stream)?
+    0
+}
+
+pub fn ng_download_i64(g: Native, mut data: [i64], ptr: u64, n: i64) -> i32 fails { std.gpu.Error } {
+    if data.len() != n.to_u64() { return -1 }
+    g.device.copy_d2h<i64>(mut data,view<i64>(ptr,n.to_u64()),g.stream)?
+    0
+}

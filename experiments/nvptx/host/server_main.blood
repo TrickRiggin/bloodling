@@ -1,0 +1,24 @@
+namespace lab
+
+pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError, std.gpu.Error, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 || args[0] != "serve" {
+            std.sys.Stdio.write_out("usage: bloodling_bin serve MODEL DRAFT [port] [fp8] [host] [max_ctx] [cache|no-cache]\n")?
+            return 2
+        }
+        let port = if args.len() > 3 {
+            std.num.parse_u64(args[3]) catch { _ => fail ParseError { msg: "invalid port" } }
+        } else { 18090u64 }
+        if port > 65535 || port == 0 { fail ParseError { msg: "port out of range" } }
+        if args.len() > 4 && args[4] != "fp8" { fail ParseError { msg: "the GPU experiment uses FP8 dense weights" } }
+        let host = if args.len() > 5 { args[5] } else { "127.0.0.1" }
+        let ctx = if args.len() > 6 {
+            std.num.parse_u64(args[6]) catch { _ => fail ParseError { msg: "invalid context" } }
+        } else { 65536u64 }
+        if ctx == 0 || ctx > 2147483647 { fail ParseError { msg: "context out of range" } }
+        let mode = if args.len() > 7 { args[7] } else { "cache" }
+        if mode != "cache" && mode != "no-cache" { fail ParseError { msg: "expected cache or no-cache" } }
+        provide { std.os.Libc } { cmd_serve(args[1],args[2],host,port.to_u16(),true,ctx.to_i32(),mode == "cache")? }
+    }
+}

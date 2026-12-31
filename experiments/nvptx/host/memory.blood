@@ -1,0 +1,153 @@
+namespace lab
+
+// The standalone runner uses only Blood's GPU library and the OS.
+// Addresses stored in Bloodling's existing weight tables are device
+// pointers. Reconstruct bounded views whenever crossing the host boundary.
+pub fn at<T>(p: u64) -> std.gpu.Ptr<T> { std.gpu.Ptr<T> { addr: p } }
+
+pub fn view<T: Copy>(p: u64, n: u64) -> std.gpu.Buf<T> {
+    std.gpu.Buf<T> { ptr: at<T>(p), len: n, bytes: n * std.mem.size_of<T>() }
+}
+
+pub fn ng_alloc(n: u64) -> u64 fails { std.gpu.Error } {
+    let dev = std.gpu.open()?
+    defer dev.close()
+    let raw = dev.alloc_bytes(n)?
+    raw.ptr.addr
+}
+pub fn ng_free(p: u64) -> i32 fails { std.gpu.Error } {
+    let dev = std.gpu.open()?
+    defer dev.close()
+    dev.free(view<u8>(p, 0))?
+    0
+}
+pub fn ng_sync() -> i32 fails { std.gpu.Error } {
+    let dev = std.gpu.open()?
+    defer dev.close()
+    dev.sync()?
+    0
+}
+pub fn ng_zero(p: u64, bytes: u64) -> i32 fails { std.gpu.Error } {
+    let dev = std.gpu.open()?
+    defer dev.close()
+    dev.zero(view<u8>(p, bytes))?
+    0
+}
+pub fn send_to<T: Copy>(p: u64, data: [T]) -> i32 fails { std.gpu.Error } {
+    let dev = std.gpu.open()?
+    defer dev.close()
+    dev.copy_h2d(view<T>(p, data.len()), data)?
+    0
+}
+pub fn ng_upload_u64(p: u64, vals: [u64], n: i64) -> i32 fails { std.gpu.Error } {
+    assert vals.len() == n.to_u64()
+    send_to<u64>(p, vals)?
+}
+pub fn ng_upload_i32(p: u64, vals: [i32], n: i64) -> i32 fails { std.gpu.Error } {
+    assert vals.len() == n.to_u64()
+    send_to<i32>(p, vals)?
+}
+pub fn ng_fill_i64(p: u64, v: i64, n: i64) -> i32 fails { std.gpu.Error } {
+    let data: Vec<i64> = Vec.filled(n.to_u64(), v)
+    send_to<i64>(p, data.view_of())?
+}
+
+@kernel("blood_copy")
+pub fn copy_words(dst: std.gpu.Ptr<u32>, src: std.gpu.Ptr<u32>, n: u64) {
+    let i = std.gpu.global_id_x().to_u64()
+    if i < n { dst[i] = src[i] }
+}
+
+pub fn ng_copy_d2d(dst: u64, src: u64, bytes: u64) -> i32 fails { std.gpu.Error } {
+    assert bytes % 4 == 0
+    let n = bytes / 4
+    copy_words.launch(at<u32>(dst), at<u32>(src), n, std.gpu.Launch { grid: ((n + 255) / 256).to_u32() })?
+    0
+}
+
+pub fn ng_mmap_upload_raw(file: [u8], offset: u64, dst: u64, bytes: u64) -> i32 fails { std.gpu.Error } {
+    if offset > file.len() || bytes > file.len() - offset {
+        fail std.gpu.Error.InvalidArg { reason: "tensor outside mapped checkpoint" }
+    }
+    send_to<u8>(dst, file[offset..offset+bytes])?
+}
+
+@kernel("blood_widen")
+pub fn widen(src: std.gpu.Ptr<u16>, dst: std.gpu.Ptr<f32>, n: u64) {
+    let i = std.gpu.global_id_x().to_u64()
+    if i < n { dst[i] = std.f32.from_bits(src[i].to_u32() << 16) }
+}
+
+pub fn ng_mmap_upload_bf16_as_f32(file: [u8], offset: u64, dst: u64, num: i64) -> i32 fails { std.gpu.Error } {
+    let n = num.to_u64()
+    let tmp = ng_alloc(n * 2)?
+    let rc = ng_mmap_upload_raw(file, offset, tmp, n * 2)?
+    assert rc == 0
+    widen.launch(at<u16>(tmp), at<f32>(dst), n, std.gpu.Launch { grid: ((n + 255) / 256).to_u32() })?
+    let _ = ng_sync()?
+    ng_free(tmp)?
+}
+
+@device
+priv fn maximum(x: f32) -> f32 {
+    let y = x
+    let d = 16u32
+    while d > 0 {
+        let v = std.gpu.shfl_xor_f32(y, d)
+        if v > y { y = v }
+        d = d >> 1
+    }
+    y
+}
+
+// Rows are even. Convert two values per thread with the same row scale
+// and round-to-nearest finite saturation as the original loader.
+@kernel("blood_quant", max_threads: 256)
+pub fn quant(src: std.gpu.Ptr<u32>, dst: std.gpu.Ptr<u16>, scales: std.gpu.Ptr<f32>, n: u32) {
+    let r = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x()
+    let sm = std.gpu.smem_base()
+    let base = r * n.to_u64()
+    let v: f32 = 0.0
+    let i = t
+    while i < n {
+        let b = src[base + i.to_u64()]
+        let a = std.f32.from_bits((b << 16) & 0x7fffffffu32)
+        let c = std.f32.from_bits(b & 0x7fff0000u32)
+        if a > v { v = a }
+        if c > v { v = c }
+        i += 256
+    }
+    v = maximum(v)
+    if (t & 31) == 0 { std.gpu.st_s_f32(sm + (t >> 5) * 4, v) }
+    std.gpu.sync()
+    let absmax = maximum(std.gpu.ld_s_f32(sm + (t & 7) * 4))
+    let scale = absmax / 448.0
+    if t == 0 { scales[r] = scale }
+    i = t
+    while i < n {
+        let p = base + i.to_u64()
+        let b = src[p]
+        let lo = std.f32.from_bits(b << 16)
+        let hi = std.f32.from_bits(b & 0xffff0000u32)
+        dst[p] = if scale > 0.0 { std.gpu.pack_e4m3x2(hi / scale, lo / scale) } else { 0u16 }
+        i += 256
+    }
+}
+pub fn ng_bf16_to_fp8_rows(x: u64, dst: u64, sc: u64, rows: i32, cols: i32) -> i32 fails { std.gpu.Error } {
+    assert cols > 0 && cols % 2 == 0
+    quant.launch(at<u32>(x), at<u16>(dst), at<f32>(sc), cols.to_u32() / 2,
+                 std.gpu.Launch { grid: rows.to_u32(), smem: 32 })?
+    0
+}
+@kernel("blood_factor")
+pub fn factor(a: std.gpu.Ptr<f32>, d: std.gpu.Ptr<f32>, num: u32, out: std.gpu.Ptr<f32>, n: u32) {
+    let i = std.gpu.global_id_x()
+    if i < n { out[i.to_u64()] = a[i.to_u64()] / d[if num == 1 { 0u64 } else { i.to_u64() }] }
+}
+pub fn ng_compute_nvfp4_factor(a: u64, d: u64, num: i32, out: u64, n: i32) -> i32 fails { std.gpu.Error } {
+    assert num == 1 || num == n
+    factor.launch(at<f32>(a), at<f32>(d), num.to_u32(), at<f32>(out), n.to_u32(),
+                  std.gpu.Launch { grid: (n.to_u32()+255) / 256 })?
+    0
+}

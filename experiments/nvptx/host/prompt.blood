@@ -1,0 +1,12 @@
+namespace lab
+
+// Use Bloodling's production tiling, tail selection and one last-token
+// vocabulary projection. Capture outside the timed requests.
+pub fn record_prompt(g: Native, w: ModelWeights, st: KvState, mut pf: WorkBufs,
+                     b: WorkBufs, plan: Vec<Visit>) fails { std.gpu.Error, LoadError } {
+    pf.graph_exec = capture_shape(g,w,st,pf,b,plan,PREFILL_CHUNK)?
+    pf.graph_exec_half = capture_shape(g,w,st,pf,b,plan,PREFILL_HALF)?
+    for m in tail_shapes() {
+        pf.graph_tails.push(capture_shape(g,w,st,pf,b,plan,m)?)
+    }
+}

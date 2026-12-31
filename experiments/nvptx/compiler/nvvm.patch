@@ -1,0 +1,432 @@
+--- a/std/gpu.blood
++++ b/std/gpu.blood
+@@ -161,6 +161,51 @@
+ pub fn sync() = @intrinsic("gpu_sync_threads");
+ pub fn sync_warp(mask: u32) = @intrinsic("gpu_sync_warp");
+ pub fn smem_base() -> u32 = @intrinsic("gpu_smem_base");
++/// Each lane supplies packed BF16 fragments and four FP32 accumulators.
++/// All lanes in the warp must participate in this matrix instruction.
++pub fn mma_m16n8k16_bf16(a: u32, b: u32, c: u32, d: u32, x: u32, y: u32,
++                         p: f32, q: f32, r: f32, s: f32) -> (f32, f32, f32, f32) =
++    @intrinsic("gpu_mma_m16n8k16_bf16");
++/// Each warp handles a 16x8 tile. TF32 inputs are encoded in u32.
++pub fn mma_m16n8k8_tf32(a: u32, b: u32, c: u32, d: u32, x: u32, y: u32,
++                         p: f32, q: f32, r: f32, s: f32) -> (f32, f32, f32, f32) =
++    @intrinsic("gpu_mma_m16n8k8_tf32");
++/// 16-byte aligned shared-memory store. The address is CTA-local.
++pub fn store_shared4(addr: u32, a: u32, b: u32, c: u32, d: u32) = @intrinsic("gpu_store_shared4");
++/// Noncoherent reads for buffers that remain immutable for this launch.
++/// The vector address must be aligned to 16 bytes, the word to 8.
++pub fn read4(addr: u64) -> (u32,u32,u32,u32) = @intrinsic("gpu_read4");
++pub fn read64(addr: u64) -> u64 = @intrinsic("gpu_read64");
++pub fn read8(addr: u64) -> u8 = @intrinsic("gpu_read8");
++/// Warp-wide shared-memory load. Each participating lane supplies an
++/// aligned address. The transposed form packs columns instead of rows.
++pub fn matrix_load4(addr: u32) -> (u32, u32, u32, u32) = @intrinsic("gpu_matrix_load4");
++pub fn matrix_load4_trans(addr: u32) -> (u32, u32, u32, u32) = @intrinsic("gpu_matrix_load4_trans");
++/// Copy one aligned 16-byte vector from global to shared memory. Commit
++/// and wait in every participating thread before a block barrier.
++pub fn copy_async16(dst: u32, src: u64) = @intrinsic("gpu_copy_async16");
++pub fn copy_commit() = @intrinsic("gpu_copy_commit");
++pub fn copy_wait() = @intrinsic("gpu_copy_wait");
++pub fn copy_wait_one() = @intrinsic("gpu_copy_wait_one");
++/// Return the old value before incrementing a CTA-local counter.
++pub fn fetch_add_shared(addr: u32, inc: u32) -> u32 = @intrinsic("gpu_fetch_add_shared");
++pub fn tf32_rna(x: f32) -> u32 = @intrinsic("gpu_tf32_rna");
++/// Expand two E4M3 values to packed BF16, using unit scales. Requires an
++/// NVPTX target with scaled FP8 conversion support (tested on sm_120a).
++pub fn e4m3x2_to_bf16x2(x: u16) -> u32 = @intrinsic("gpu_e4m3x2_to_bf16x2");
++/// Expand a packed E2M1 byte to two BF16 lanes using unit scales.
++pub fn e2m1x2_to_bf16x2(x: u16) -> u32 = @intrinsic("gpu_e2m1x2_to_bf16x2");
++pub fn mul_bf16x2(x: u32, y: u32) -> u32 = @intrinsic("gpu_mul_bf16x2");
++/// Two FP32 values to E4M3 (saturate to finite, nearest-even).
++pub fn pack_e4m3x2(high: f32, low: f32) -> u16 = @intrinsic("gpu_pack_e4m3x2");
++pub fn sin_approx_f32(x: f32) -> f32 = @intrinsic("gpu_sin_approx_f32");
++pub fn cos_approx_f32(x: f32) -> f32 = @intrinsic("gpu_cos_approx_f32");
++pub fn sqrt_rn_f32(x: f32) -> f32 = @intrinsic("gpu_sqrt_rn_f32");
++pub fn round_bf16(x: f32) -> f32 = @intrinsic("gpu_round_bf16");
++/// One rounding toward negative infinity. Useful for exponent reduction.
++pub fn fma_rm_f32(a: f32, b: f32, c: f32) -> f32 = @intrinsic("gpu_fma_rm_f32");
++/// Round to nearest, then clamp to [0,1]. A NaN maps to zero.
++pub fn fma_sat_f32(a: f32, b: f32, c: f32) -> f32 = @intrinsic("gpu_fma_sat_f32");
+ pub fn fma_f32(a: f32, b: f32, c: f32) -> f32 = @intrinsic("gpu_fma_f32");
+ pub fn ex2_f32(x: f32) -> f32 = @intrinsic("gpu_ex2_f32");
+ pub fn rsqrt_f32(x: f32) -> f32 = @intrinsic("gpu_rsqrt_f32");
+--- a/compiler/bir/ptx.blood
++++ b/compiler/bir/ptx.blood
+@@ -394,6 +394,26 @@
+         "gpu_clock64" | "gpu_globaltimer" => .Some(gpu_volatile_spec(name, "=l")),
+         "gpu_sync_threads" => .Some(gpu_barrier_spec(name, "~{memory}")),
+         "gpu_sync_warp" => .Some(gpu_barrier_spec(name, "r,~{memory}")),
++        "gpu_mma_m16n8k16_bf16" => .Some(gpu_builtin_spec(name, "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", false, true, false, true, false)),
++        "gpu_mma_m16n8k8_tf32" => .Some(gpu_builtin_spec(name, "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", false, true, false, true, false)),
++        "gpu_store_shared4" => .Some(gpu_store_spec(name, "r,r,r,r,r,~{memory}")),
++        "gpu_read4" => .Some(gpu_load_spec(name, "=r,=r,=r,=r,l")),
++        "gpu_read64" => .Some(gpu_load_spec(name, "=l,l")),
++        "gpu_read8" => .Some(gpu_load_spec(name, "=b,l")),
++        "gpu_matrix_load4" | "gpu_matrix_load4_trans" => .Some(gpu_builtin_spec(name, "=r,=r,=r,=r,r", false, true, true, false, false)),
++        "gpu_copy_async16" => .Some(gpu_barrier_spec(name, "r,l,~{memory}")),
++        "gpu_copy_commit" | "gpu_copy_wait" | "gpu_copy_wait_one" => .Some(gpu_barrier_spec(name, "~{memory}")),
++        "gpu_fetch_add_shared" => .Some(gpu_store_spec(name, "=r,r,r,~{memory}")),
++        "gpu_tf32_rna" => .Some(gpu_pure_spec(name, "=r,f")),
++        "gpu_e4m3x2_to_bf16x2" => .Some(gpu_pure_spec(name, "=r,h")),
++        "gpu_e2m1x2_to_bf16x2" => .Some(gpu_pure_spec(name, "=r,h")),
++        "gpu_mul_bf16x2" => .Some(gpu_pure_spec(name, "=r,r,r")),
++        "gpu_pack_e4m3x2" => .Some(gpu_pure_spec(name, "=h,f,f")),
++        "gpu_sin_approx_f32" => .Some(gpu_pure_spec(name, "=f,f")),
++        "gpu_cos_approx_f32" => .Some(gpu_pure_spec(name, "=f,f")),
++        "gpu_sqrt_rn_f32" => .Some(gpu_pure_spec(name, "=f,f")),
++        "gpu_round_bf16" => .Some(gpu_pure_spec(name, "=f,f")),
++        "gpu_fma_rm_f32" | "gpu_fma_sat_f32" => .Some(gpu_pure_spec(name, "=f,f,f,f")),
+         "gpu_fma_f32" => .Some(gpu_pure_spec(name, "=f,f,f,f")),
+         "gpu_ex2_f32" | "gpu_rsqrt_f32" | "gpu_rcp_f32" => .Some(gpu_pure_spec(name, "=f,f")),
+         "gpu_shfl_down_f32" | "gpu_shfl_xor_f32" => .Some(gpu_shuffle_spec(name, "=f,f,r")),
+--- a/compiler/llvm/nvptx/ptx.blood
++++ b/compiler/llvm/nvptx/ptx.blood
+@@ -260,7 +260,8 @@
+     let vec = "%gpu_v_$n"
+     let addr = reg_ssa(fe, args[0])
+     inst_push(mut e.out, fe, "  $ptr = inttoptr i64 $addr to ptr addrspace(1)")
+-    inst_push(mut e.out, fe, "  $vec = load $vector, ptr addrspace(1) $ptr, align 16")
++    let hint = if name == "read4" { ", !invariant.load !{}" } else { "" }
++    inst_push(mut e.out, fe, "  $vec = load $vector, ptr addrspace(1) $ptr, align 16$hint")
+     let dead = reg_dead(fe, dst)
+     let dty = body_reg_ty(c, dst)
+     for k in 0..4u64 {
+@@ -282,13 +283,17 @@
+     args: Vec<u32>,
+     name: str,
+ ) fails { BodyGap } {
+-    ptx_check_address_ty(m, c, args[0], .Global)?
++    let shared = name == "store_shared4"
++    let width = if shared { "i32" } else { "i64" }
++    let space = if shared { "3" } else { "1" }
++    if shared { ptx_check_address_ty(m, c, args[0], .Shared)? }
++    else { ptx_check_address_ty(m, c, args[0], .Global)? }
+     let (lane, vector) = ptx_vector_parts(name)
+     for i in 1u64..5u64 { ptx_check_value_ty(m, c, args[i], lane)? }
+     let n = fresh_tmp(mut fe)
+     let ptr = "%gpu_p_$n"
+     let addr = reg_ssa(fe, args[0])
+-    inst_push(mut e.out, fe, "  $ptr = inttoptr i64 $addr to ptr addrspace(1)")
++    inst_push(mut e.out, fe, "  $ptr = inttoptr $width $addr to ptr addrspace($space)")
+     let current = "undef"
+     for k in 0..4u64 {
+         let next = "%gpu_v_${n}_$k"
+@@ -298,3 +303,3 @@
+     }
+-    inst_push(mut e.out, fe, "  store $vector $current, ptr addrspace(1) $ptr, align 16")
++    inst_push(mut e.out, fe, "  store $vector $current, ptr addrspace($space) $ptr, align 16")
+ }
+@@ -338,6 +343,198 @@
+         inst_push(mut e.out, fe, "  call void @llvm.nvvm.bar.warp.sync(i32 ${reg_ssa(fe, args[0])}) convergent nounwind")
+         return true
+     }
++    if name == "store_shared4" {
++        ptx_builtin_arity(pc, args, 0u64, 5u64)?
++        ptx_emit_vector_store(mut e, mut fe, m, c, args, name)?
++        return true
++    }
++    if name == "read4" {
++        ptx_builtin_arity(pc, args, 4u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_emit_vector_load(mut e, mut fe, m, c, d, args, name)?
++        return true
++    }
++    if name == "read8" || name == "read64" {
++        ptx_builtin_arity(pc, args, 1u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        let kind = if name == "read8" { "i8" } else { "i64" }
++        let alignment = if name == "read8" { "1" } else { "8" }
++        ptx_check_value_ty(m, c, d, kind)?
++        ptx_check_address_ty(m, c, args[0], .Global)?
++        let n = fresh_tmp(mut fe)
++        inst_push(mut e.out, fe, "  %gpu_ro_$n = inttoptr i64 ${reg_ssa(fe, args[0])} to ptr addrspace(1)")
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = load $kind, ptr addrspace(1) %gpu_ro_$n, align $alignment, !invariant.load !{}")
++        return true
++    }
++    if name == "matrix_load4" || name == "matrix_load4_trans" {
++        ptx_builtin_arity(pc, args, 4u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        let items = ptx_tuple_items(m, c, d, "i32")?
++        ptx_check_value_ty(m, c, args[0], "i32")?
++        let n = fresh_tmp(mut fe)
++        let op = if name == "matrix_load4" { "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3" }
++                 else { "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16.p3" }
++        let kind = "{ i32, i32, i32, i32 }"
++        inst_push(mut e.out, fe, "  %gpu_maddr_$n = inttoptr i32 ${reg_ssa(fe, args[0])} to ptr addrspace(3)")
++        inst_push(mut e.out, fe, "  %gpu_frag_$n = call $kind @$op(ptr addrspace(3) %gpu_maddr_$n) convergent nounwind")
++        if !reg_dead(fe, d) {
++            let dty = body_reg_ty(c, d)
++            for k in 0u64..4u64 {
++                let value = "%gpu_elem_${n}_$k"
++                inst_push(mut e.out, fe, "  $value = extractvalue $kind %gpu_frag_$n, $k")
++                let ptr = field_gep(mut e.out, fe, m, mut e.memo, dty, k, "%gpu_f_${n}_$k", reg_cell(fe, d))
++                let align = type_size_align(m, mut e.memo.abi, items[k]).align
++                push_ir_store(mut e.out, fe, "i32", value, ptr, align)
++            }
++        }
++        return true
++    }
++    if name == "copy_async16" {
++        ptx_builtin_arity(pc, args, 0u64, 2u64)?
++        ptx_check_value_ty(m, c, args[0], "i32")?
++        ptx_check_value_ty(m, c, args[1], "i64")?
++        let n = fresh_tmp(mut fe)
++        inst_push(mut e.out, fe, "  %gpu_dest_$n = inttoptr i32 ${reg_ssa(fe, args[0])} to ptr addrspace(3)")
++        inst_push(mut e.out, fe, "  %gpu_src_$n = inttoptr i64 ${reg_ssa(fe, args[1])} to ptr addrspace(1)")
++        inst_push(mut e.out, fe, "  call void @llvm.nvvm.cp.async.cg.shared.global.16(ptr addrspace(3) %gpu_dest_$n, ptr addrspace(1) %gpu_src_$n) convergent nounwind")
++        return true
++    }
++    if name == "copy_commit" || name == "copy_wait" || name == "copy_wait_one" {
++        ptx_builtin_arity(pc, args, 0u64, 0u64)?
++        if name == "copy_commit" {
++            inst_push(mut e.out, fe, "  call void @llvm.nvvm.cp.async.commit.group() convergent nounwind")
++        } else {
++            let pending = if name == "copy_wait" { "0" } else { "1" }
++            inst_push(mut e.out, fe, "  call void @llvm.nvvm.cp.async.wait.group(i32 $pending) convergent nounwind")
++        }
++        return true
++    }
++    if name == "fetch_add_shared" {
++        ptx_builtin_arity(pc, args, 1u64, 2u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "i32")?
++        for reg in args { ptx_check_value_ty(m, c, reg, "i32")? }
++        let n = fresh_tmp(mut fe)
++        inst_push(mut e.out, fe, "  %gpu_ctr_$n = inttoptr i32 ${reg_ssa(fe, args[0])} to ptr addrspace(3)")
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = atomicrmw add ptr addrspace(3) %gpu_ctr_$n, i32 ${reg_ssa(fe, args[1])} monotonic, align 4")
++        return true
++    }
++    if name == "tf32_rna" {
++        ptx_builtin_arity(pc, args, 1u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "i32")?
++        ptx_check_value_ty(m, c, args[0], "float")?
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call i32 @llvm.nvvm.f2tf32.rna(float ${reg_ssa(fe, args[0])}) nounwind")
++        return true
++    }
++    if name == "mma_m16n8k16_bf16" || name == "mma_m16n8k8_tf32" {
++        ptx_builtin_arity(pc, args, 4u64, 10u64)?
++        let d = ptx_builtin_dst(dst)?
++        let items = ptx_tuple_items(m, c, d, "float")?
++        let operands: str = ""
++        for i in 0u64..10u64 {
++            let ty = if i < 6 { "i32" } else { "float" }
++            ptx_check_value_ty(m, c, args[i], ty)?
++            if i > 0 { operands = "$operands, " }
++            operands = "$operands$ty ${reg_ssa(fe, args[i])}"
++        }
++        let n = fresh_tmp(mut fe)
++        let kind = "{ float, float, float, float }"
++        let op = if name == "mma_m16n8k8_tf32" { "llvm.nvvm.mma.m16n8k8.row.col.tf32" }
++                 else { "llvm.nvvm.mma.m16n8k16.row.col.bf16" }
++        inst_push(mut e.out, fe, "  %gpu_mma_$n = call $kind @$op($operands) convergent nounwind")
++        if !reg_dead(fe, d) {
++            let dty = body_reg_ty(c, d)
++            for k in 0u64..4u64 {
++                let value = "%gpu_mma_${n}_$k"
++                inst_push(mut e.out, fe, "  $value = extractvalue $kind %gpu_mma_$n, $k")
++                let ptr = field_gep(mut e.out, fe, m, mut e.memo, dty, k, "%gpu_f_${n}_$k", reg_cell(fe, d))
++                let align = type_size_align(m, mut e.memo.abi, items[k]).align
++                push_ir_store(mut e.out, fe, "float", value, ptr, align)
++            }
++        }
++        return true
++    }
++    if name == "mul_bf16x2" {
++        ptx_builtin_arity(pc, args, 1u64, 2u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "i32")?
++        for reg in args { ptx_check_value_ty(m, c, reg, "i32")? }
++        let n = fresh_tmp(mut fe)
++        inst_push(mut e.out, fe, "  %gpu_a_$n = bitcast i32 ${reg_ssa(fe, args[0])} to <2 x bfloat>")
++        inst_push(mut e.out, fe, "  %gpu_b_$n = bitcast i32 ${reg_ssa(fe, args[1])} to <2 x bfloat>")
++        inst_push(mut e.out, fe, "  %gpu_mul_$n = fmul <2 x bfloat> %gpu_a_$n, %gpu_b_$n")
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = bitcast <2 x bfloat> %gpu_mul_$n to i32")
++        return true
++    }
++    if name == "e4m3x2_to_bf16x2" || name == "e2m1x2_to_bf16x2" {
++        ptx_builtin_arity(pc, args, 1u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "i32")?
++        ptx_check_value_ty(m, c, args[0], "i16")?
++        let n = fresh_tmp(mut fe)
++        let src = if name == "e4m3x2_to_bf16x2" { "e4m3x2" } else { "e2m1x2" }
++        let op = "llvm.nvvm.${src}.to.bf16x2.rn.scale.n2.ue8m0"
++        // 0x7f7f is a pair of unit UE8M0 scales.
++        inst_push(mut e.out, fe, "  %gpu_fp8_$n = call <2 x bfloat> @$op(i16 ${reg_ssa(fe, args[0])}, i16 32639) nounwind")
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = bitcast <2 x bfloat> %gpu_fp8_$n to i32")
++        return true
++    }
++    if name == "pack_e4m3x2" {
++        ptx_builtin_arity(pc, args, 1u64, 2u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "i16")?
++        for reg in args { ptx_check_value_ty(m, c, reg, "float")? }
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call i16 @llvm.nvvm.ff.to.e4m3x2.rn(float ${reg_ssa(fe, args[0])}, float ${reg_ssa(fe, args[1])}) nounwind")
++        return true
++    }
++    if name == "fma_rm_f32" || name == "fma_sat_f32" {
++        ptx_builtin_arity(pc, args, 1u64, 3u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "float")?
++        for arg in args { ptx_check_value_ty(m, c, arg, "float")? }
++        let op = if name == "fma_rm_f32" { "llvm.nvvm.fma.rm.f" } else { "llvm.nvvm.fma.rn.sat.f" }
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call float @${op}(float ${reg_ssa(fe, args[0])}, float ${reg_ssa(fe, args[1])}, float ${reg_ssa(fe, args[2])}) nounwind")
++        return true
++    }
++    if name == "round_bf16" {
++        ptx_builtin_arity(pc, args, 1u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "float")?
++        ptx_check_value_ty(m, c, args[0], "float")?
++        let n = fresh_tmp(mut fe)
++        inst_push(mut e.out, fe, "  %gpu_bf_$n = call bfloat @llvm.nvvm.f2bf16.rn(float ${reg_ssa(fe, args[0])}) nounwind")
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = fpext bfloat %gpu_bf_$n to float")
++        return true
++    }
++    if name == "rcp_f32" || name == "ex2_f32" || name == "rsqrt_f32" || name == "sqrt_rn_f32" || name == "sin_approx_f32" || name == "cos_approx_f32" {
++        ptx_builtin_arity(pc, args, 1u64, 1u64)?
++        let d = ptx_builtin_dst(dst)?
++        ptx_check_value_ty(m, c, d, "float")?
++        ptx_check_value_ty(m, c, args[0], "float")?
++        let op = if name == "rcp_f32" { "llvm.nvvm.rcp.approx.ftz.f" }
++                 else if name == "rsqrt_f32" { "llvm.nvvm.rsqrt.approx.f" }
++                 else if name == "sin_approx_f32" { "llvm.nvvm.sin.approx.f" }
++                 else if name == "cos_approx_f32" { "llvm.nvvm.cos.approx.f" }
++                 else if name == "sqrt_rn_f32" { "llvm.nvvm.sqrt.rn.f" }
++                 else { "llvm.nvvm.ex2.approx.ftz.f32" }
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call float @$op(float ${reg_ssa(fe, args[0])}) nounwind")
++        return true
++    }
++    if name == "shfl_down_f32" || name == "shfl_xor_f32" || name == "shfl_down_u32" || name == "shfl_xor_u32" {
++        ptx_builtin_arity(pc, args, 1u64, 2u64)?
++        let d = ptx_builtin_dst(dst)?
++        let fp = name == "shfl_down_f32" || name == "shfl_xor_f32"
++        let kind = if fp { "float" } else { "i32" }
++        let suffix = if fp { "f32" } else { "i32" }
++        let op = if name.starts_with("shfl_down") { "down" } else { "bfly" }
++        ptx_check_value_ty(m, c, d, kind)?
++        ptx_check_value_ty(m, c, args[0], kind)?
++        ptx_check_value_ty(m, c, args[1], "i32")?
++        let args_ir = "i32 -1, $kind ${reg_ssa(fe, args[0])}, i32 ${reg_ssa(fe, args[1])}, i32 31"
++        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call $kind @llvm.nvvm.shfl.sync.${op}.$suffix($args_ir) convergent nounwind")
++        return true
++    }
+     if name == "fma_f32" {
+         ptx_builtin_arity(pc, args, 1u64, 3u64)?
+         let d = ptx_builtin_dst(dst)?
+@@ -433,31 +630,6 @@
+             "sm_id" => sp.asm_text = "mov.u32 $0, %smid;",
+             "clock64" => sp.asm_text = "mov.u64 $0, %clock64;",
+             "globaltimer" => sp.asm_text = "mov.u64 $0, %globaltimer;",
+-            "ex2_f32" => {
+-                sp.asm_text = "ex2.approx.ftz.f32 $0, $1;"
+-                sp.pure = true
+-                sp.sideeffect = false
+-            }
+-            "rsqrt_f32" => {
+-                sp.asm_text = "rsqrt.approx.f32 $0, $1;"
+-                sp.pure = true
+-                sp.sideeffect = false
+-            }
+-            "rcp_f32" => {
+-                sp.asm_text = "rcp.approx.ftz.f32 $0, $1;"
+-                sp.pure = true
+-                sp.sideeffect = false
+-            }
+-            "shfl_down_f32" | "shfl_down_u32" => {
+-                sp.asm_text = "shfl.sync.down.b32 $0, $1, $2, 31, 0xffffffff;"
+-                sp.convergent = true
+-                sp.sideeffect = false
+-            }
+-            "shfl_xor_f32" | "shfl_xor_u32" => {
+-                sp.asm_text = "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;"
+-                sp.convergent = true
+-                sp.sideeffect = false
+-            }
+             "ld_g_nc_u32" => sp.asm_text = "ld.global.nc.b32 $0, [$1];",
+             "ld_g_nc_f32" => sp.asm_text = "ld.global.nc.f32 $0, [$1];",
+             _ => fail BodyGap { reason: "unknown GPU builtin: $name" },
+--- a/compiler/llvm/nvptx/module.blood
++++ b/compiler/llvm/nvptx/module.blood
+@@ -153,6 +153,78 @@
+     if functions_ir.contains("@llvm.nvvm.bar.warp.sync(") {
+         nvptx_push_decl(mut out, mut names, "llvm.nvvm.bar.warp.sync", "declare void @llvm.nvvm.bar.warp.sync(i32) convergent nounwind\n")
+     }
++    if functions_ir.contains("@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3", "declare { i32, i32, i32, i32 } @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3(ptr addrspace(3)) convergent nounwind\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16.p3(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16.p3", "declare { i32, i32, i32, i32 } @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16.p3(ptr addrspace(3)) convergent nounwind\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.cp.async.cg.shared.global.16(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.cp.async.cg.shared.global.16", "declare void @llvm.nvvm.cp.async.cg.shared.global.16(ptr addrspace(3), ptr addrspace(1)) convergent nounwind\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.cp.async.commit.group(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.cp.async.commit.group", "declare void @llvm.nvvm.cp.async.commit.group() convergent nounwind\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.cp.async.wait.group(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.cp.async.wait.group", "declare void @llvm.nvvm.cp.async.wait.group(i32) convergent nounwind\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.mma.m16n8k16.row.col.bf16(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.mma.m16n8k16.row.col.bf16", "declare { float, float, float, float } @llvm.nvvm.mma.m16n8k16.row.col.bf16(i32, i32, i32, i32, i32, i32, float, float, float, float) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.mma.m16n8k8.row.col.tf32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.mma.m16n8k8.row.col.tf32", "declare { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.tf32(i32, i32, i32, i32, i32, i32, float, float, float, float) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.f2tf32.rna(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.f2tf32.rna", "declare i32 @llvm.nvvm.f2tf32.rna(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.e4m3x2.to.bf16x2.rn.scale.n2.ue8m0(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.e4m3x2.to.bf16x2.rn.scale.n2.ue8m0", "declare <2 x bfloat> @llvm.nvvm.e4m3x2.to.bf16x2.rn.scale.n2.ue8m0(i16, i16) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.e2m1x2.to.bf16x2.rn.scale.n2.ue8m0(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.e2m1x2.to.bf16x2.rn.scale.n2.ue8m0", "declare <2 x bfloat> @llvm.nvvm.e2m1x2.to.bf16x2.rn.scale.n2.ue8m0(i16, i16) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.f2bf16.rn(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.f2bf16.rn", "declare bfloat @llvm.nvvm.f2bf16.rn(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.ff.to.e4m3x2.rn(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.ff.to.e4m3x2.rn", "declare i16 @llvm.nvvm.ff.to.e4m3x2.rn(float, float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.rsqrt.approx.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.rsqrt.approx.f", "declare float @llvm.nvvm.rsqrt.approx.f(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.sqrt.rn.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.sqrt.rn.f", "declare float @llvm.nvvm.sqrt.rn.f(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.sin.approx.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.sin.approx.f", "declare float @llvm.nvvm.sin.approx.f(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.cos.approx.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.cos.approx.f", "declare float @llvm.nvvm.cos.approx.f(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.rcp.approx.ftz.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.rcp.approx.ftz.f", "declare float @llvm.nvvm.rcp.approx.ftz.f(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.ex2.approx.ftz.f32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.ex2.approx.ftz.f32", "declare float @llvm.nvvm.ex2.approx.ftz.f32(float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.shfl.sync.bfly.f32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.shfl.sync.bfly.f32", "declare float @llvm.nvvm.shfl.sync.bfly.f32(i32, float, i32, i32) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.shfl.sync.bfly.i32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.shfl.sync.bfly.i32", "declare i32 @llvm.nvvm.shfl.sync.bfly.i32(i32, i32, i32, i32) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.shfl.sync.down.f32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.shfl.sync.down.f32", "declare float @llvm.nvvm.shfl.sync.down.f32(i32, float, i32, i32) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.shfl.sync.down.i32(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.shfl.sync.down.i32", "declare i32 @llvm.nvvm.shfl.sync.down.i32(i32, i32, i32, i32) convergent nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.fma.rm.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.fma.rm.f", "declare float @llvm.nvvm.fma.rm.f(float, float, float) nounwind memory(none)\n")
++    }
++    if functions_ir.contains("@llvm.nvvm.fma.rn.sat.f(") {
++        nvptx_push_decl(mut out, mut names, "llvm.nvvm.fma.rn.sat.f", "declare float @llvm.nvvm.fma.rn.sat.f(float, float, float) nounwind memory(none)\n")
++    }
+     if functions_ir.contains("@llvm.fma.f32(") {
+         nvptx_push_decl(mut out, mut names, "llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind memory(none)\n")
+     }

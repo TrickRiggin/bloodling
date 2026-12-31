@@ -1,0 +1,372 @@
+namespace lab
+
+// Count up to 8,192 expert visits. Store (slot count, tile count) as
+// two 16-bit integers and scan both at once. Shared atomics only affect
+// work order. Each output returns to its own original routing slot.
+@kernel("blood_prompt_groups", max_threads: 256)
+pub fn prompt_groups(ids: std.gpu.Ptr<u32>, rows: u32, slots: std.gpu.Ptr<u32>) {
+    let t = std.gpu.tid_x()
+    let sm = std.gpu.smem_base()
+    let tile = if rows <= 256 { 32u32 } else { 64u32 }
+    let total = rows*8
+    if t < 128 { std.gpu.st_s_u32(sm + t*4,0) }
+    std.gpu.sync()
+    let i = t
+    while i < total {
+        let key = ids[i.to_u64()]
+        if key < 128 { let _ = std.gpu.fetch_add_shared(sm + key*4, 1) }
+        i += 256
+    }
+    std.gpu.sync()
+    let lane = t & 31
+    let warp = t >> 5
+    let e = warp*32 + (31-lane)
+    let count = 0u32
+    let off = 0u32
+    if t < 128 {
+        count = std.gpu.ld_s_u32(sm + e*4)
+        let pair = count | (((count + tile - 1)/tile) << 16)
+        off = pair
+        let d = 1u32
+        while d < 32 {
+            let a = std.gpu.shfl_down_u32(off, d)
+            if lane+d < 32 { off += a }
+            d *= 2
+        }
+        if lane == 0 { std.gpu.st_s_u32(sm + 512 + warp*4, off) }
+        off -= pair
+    }
+    std.gpu.sync()
+    if t < 128 {
+        for j in 0u32..3u32 {
+            if j < warp { off += std.gpu.ld_s_u32(sm + 512 + j*4) }
+        }
+        let start = off & 65535
+        std.gpu.st_s_u32(sm + e*4, start)
+        let bucket = off >> 16
+        let k = 0u32
+        while k < count {
+            let n = if count-k < tile { count-k } else { tile }
+            slots[bucket.to_u64()+1] = e | ((start+k) << 7) | (n << 21)
+            k += tile
+            bucket += 1
+        }
+        if e == 127 { slots[0] = bucket }
+    }
+    std.gpu.sync()
+    i = t
+    while i < total {
+        let key = ids[i.to_u64()]
+        if key < 128 {
+            let next = std.gpu.fetch_add_shared(sm + key*4, 1)
+            slots[512+next.to_u64()] = i
+        }
+        i += 256
+    }
+}
+
+@device
+priv fn expand4x8(word: u32, s: u32) -> (u32,u32,u32,u32) {
+    (std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2(word.to_u16()), s),
+     std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2((word>>8).to_u16()), s),
+     std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2((word>>16).to_u16()), s),
+     std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2((word>>24).to_u16()), s))
+}
+
+@device
+priv fn expand8x8(a: u32, b: u32, s: u32) -> (u32,u32,u32,u32) {
+    (std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2(a.to_u16()),s),
+     std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2((a>>16).to_u16()),s),
+     std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2(b.to_u16()),s),
+     std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2((b>>16).to_u16()),s))
+}
+
+@device
+priv fn swish(g: f32, u: f32) -> u16 {
+    let a = std.gpu.round_bf16(g)
+    let b = std.gpu.round_bf16(u)
+    let sig = 1.0f32 / (1.0 + route_exp(-a))
+    to_bits16(limited(a,4.0) * sig * limited(b,25.0))
+}
+
+@device
+priv fn scatter(up: bool, buf: u32, out: std.gpu.Ptr<u16>, m: u32, count: u32,
+                col: u32, d: (f32,f32,f32,f32), factor: f32) {
+    let a = d.0*factor
+    let b = d.1*factor
+    let c = d.2*factor
+    let f = d.3*factor
+    if up {
+        let u0 = std.gpu.shfl_xor_f32(a,4)
+        let u1 = std.gpu.shfl_xor_f32(b,4)
+        let u2 = std.gpu.shfl_xor_f32(c,4)
+        let u3 = std.gpu.shfl_xor_f32(f,4)
+        if (col & 1) == 0 {
+            if m < count {
+                let off = (std.gpu.ld_s_u32(buf + m*4)*1152 + (col>>1)).to_u64()
+                out[off] = swish(a,u0)
+                out[off+4] = swish(c,u2)
+            }
+            if m+1 < count {
+                let off = (std.gpu.ld_s_u32(buf + m*4 + 4)*1152 + (col>>1)).to_u64()
+                out[off] = swish(b,u1)
+                out[off+4] = swish(f,u3)
+            }
+        }
+    } else {
+        if m < count {
+            let off = (std.gpu.ld_s_u32(buf+m*4)*2304 + col).to_u64()
+            out[off] = to_bits16(a)
+            out[off+8] = to_bits16(c)
+        }
+        if m+1 < count {
+            let off = (std.gpu.ld_s_u32(buf+m*4+4)*2304 + col).to_u64()
+            out[off] = to_bits16(b)
+            out[off+8] = to_bits16(f)
+        }
+    }
+}
+
+// A 64 x 64 tile with 64 input channels per iteration.
+@device
+priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
+               factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>, up: bool, fp4: bool) {
+    let bucket = std.gpu.bid_y()
+    if bucket >= slots[0] { return }
+    let desc = slots[bucket.to_u64()+1]
+    let key = desc & 127
+    let begin = (desc >> 7) & 16383
+    let count = desc >> 21
+    let t = std.gpu.tid_x()
+    let lane = t & 31
+    let ra = t >> 2
+    let c0 = std.gpu.bid_x()*64
+    let wr = t >> 6
+    let wt = (t >> 5) & 1
+    let width = if up { 2304u32 } else { 1152u32 }
+    let sm = std.gpu.smem_base()
+    let buf = sm + 18432
+    if t < count { std.gpu.st_s_u32(buf+t*4, slots[512+(begin+t).to_u64()]) }
+    std.gpu.sync()
+    let mk = if ra < count { std.gpu.ld_s_u32(buf+ra*4) } else { 0u32 }
+    let token = if up { mk >> 3 } else { mk }
+    let xp = x + (token*width*2 + (t&3)*32).to_u64()
+    let offset = ((key*2304+c0+ra)*width + (t&3)*16).to_u64()
+    let sw = sm + ra*144 + (t&3)*32
+    let sx = sw + 9216
+    let addr = sm + (lane&15)*144 + (lane>>4)*16
+    let aw = addr + wr*2304
+    let ax = addr + 9216 + wt*2304
+    let d0 = (0.0f32,0.0f32,0.0f32,0.0f32)
+    let d1 = d0
+    let d2 = d0
+    let d3 = d0
+    // Read one iteration ahead. Decompress the current tile while
+    // global loads for the next one run through the memory hierarchy.
+    let scale = if fp4 { std.gpu.read8(scales+(offset>>4)) } else { std.gpu.read8(scales+(offset>>5)) }
+    let packed = if fp4 { std.gpu.read64(w+(offset>>1)) } else { 0u64 }
+    let zero = (0u32,0u32,0u32,0u32)
+    let bytes = if fp4 { zero } else { std.gpu.read4(w+offset) }
+    let x0 = if ra < count { std.gpu.read4(xp) } else { zero }
+    let x1 = if ra < count { std.gpu.read4(xp+16) } else { zero }
+    let k = 0u64
+    while k < width.to_u64() {
+        let s = if fp4 { duplicate(std.gpu.e4m3x2_to_bf16x2(scale.to_u16())) } else { ue8(scale) }
+        if fp4 {
+            store4_words(sw,expand4x8(packed.to_u32(),s))
+            store4_words(sw+16,expand4x8((packed>>32).to_u32(),s))
+        } else {
+            store4_words(sw,expand8x8(bytes.0,bytes.1,s))
+            store4_words(sw+16,expand8x8(bytes.2,bytes.3,s))
+        }
+        store4_words(sx,x0)
+        store4_words(sx+16,x1)
+        if k+64 < width.to_u64() {
+            let src = offset+k+64
+            if fp4 {
+                scale = std.gpu.read8(scales+(src>>4))
+                packed = std.gpu.read64(w+(src>>1))
+            } else {
+                scale = std.gpu.read8(scales+(src>>5))
+                bytes = std.gpu.read4(w+src)
+            }
+            if ra < count {
+                x0 = std.gpu.read4(xp+k*2+128)
+                x1 = std.gpu.read4(xp+k*2+144)
+            }
+        }
+        std.gpu.sync()
+        for j in 0u32..4u32 {
+            let a = std.gpu.matrix_load4(aw+j*32)
+            let b = std.gpu.matrix_load4(ax+j*32)
+            d0 = mma_a(a,b,d0)
+            d1 = mma_b(a,b,d1)
+            if count > 32 {
+                let c = std.gpu.matrix_load4(ax+4608+j*32)
+                d2 = mma_a(a,c,d2)
+                d3 = mma_b(a,c,d3)
+            }
+        }
+        std.gpu.sync()
+        k += 64
+    }
+    let factor = if fp4 { factors[key.to_u64()] } else { 1.0f32 }
+    let col = c0 + wr*16 + (lane>>2)
+    let m = wt*16 + 2*(t&3)
+    scatter(up,buf,out,m,count,col,d0,factor)
+    scatter(up,buf,out,m+8,count,col,d1,factor)
+    if count > 32 {
+        scatter(up,buf,out,m+32,count,col,d2,factor)
+        scatter(up,buf,out,m+40,count,col,d3,factor)
+    }
+}
+
+// Short prompts have fewer visits per expert. Trade half the rows
+// for twice the reduction depth and fewer block barriers.
+@device
+priv fn routed_32(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
+               factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>, up: bool, fp4: bool) {
+    let bucket = std.gpu.bid_y()
+    if bucket >= slots[0] { return }
+    let desc = slots[bucket.to_u64()+1]
+    let key = desc & 127
+    let begin = (desc >> 7) & 16383
+    let count = desc >> 21
+    let t = std.gpu.tid_x()
+    let lane = t & 31
+    let ra = t >> 2
+    let c0 = std.gpu.bid_x()*64
+    let wr = t >> 6
+    let wt = (t >> 5) & 1
+    let width = if up { 2304u32 } else { 1152u32 }
+    let sm = std.gpu.smem_base()
+    let buf = sm + 26112
+    if t < count { std.gpu.st_s_u32(buf+t*4, slots[512+(begin+t).to_u64()]) }
+    std.gpu.sync()
+    let mk = if ra < count { std.gpu.ld_s_u32(buf+ra*4) } else { 0u32 }
+    let token = if up { mk >> 3 } else { mk }
+    let xp = x + (token*width*2 + (t&3)*64).to_u64()
+    let offset = ((key*2304+c0+ra)*width + (t&3)*32).to_u64()
+    let sw = sm + ra*272 + (t&3)*64
+    let sx = sw + 17408
+    let addr = sm + (lane&15)*272 + (lane>>4)*16
+    let aw = addr + wr*4352
+    let ax = addr + 17408 + wt*4352
+    let d0 = (0.0f32,0.0f32,0.0f32,0.0f32)
+    let d1 = d0
+    let zero = (0u32,0u32,0u32,0u32)
+    let scale = if fp4 { std.gpu.ld_g_u16(scales+(offset>>4)) } else { std.gpu.read8(scales+(offset>>5)).to_u16() }
+    let low = if fp4 { std.gpu.read4(w+(offset>>1)) } else { std.gpu.read4(w+offset) }
+    let high = if fp4 { zero } else { std.gpu.read4(w+offset+16) }
+    let x0 = if ra < count { std.gpu.read4(xp) } else { zero }
+    let x1 = if ra < count { std.gpu.read4(xp+16) } else { zero }
+    let x2 = if ra < count { std.gpu.read4(xp+32) } else { zero }
+    let x3 = if ra < count { std.gpu.read4(xp+48) } else { zero }
+    let k = 0u64
+    while k < width.to_u64() {
+        if fp4 {
+            let ss = std.gpu.e4m3x2_to_bf16x2(scale)
+            let sl = duplicate(ss)
+            let sh = duplicate(ss>>16)
+            store4_words(sw,expand4x8(low.0,sl))
+            store4_words(sw+16,expand4x8(low.1,sl))
+            store4_words(sw+32,expand4x8(low.2,sh))
+            store4_words(sw+48,expand4x8(low.3,sh))
+        } else {
+            let s = ue8(scale.to_u8())
+            store4_words(sw,expand8x8(low.0,low.1,s))
+            store4_words(sw+16,expand8x8(low.2,low.3,s))
+            store4_words(sw+32,expand8x8(high.0,high.1,s))
+            store4_words(sw+48,expand8x8(high.2,high.3,s))
+        }
+        if ra < 32 {
+            store4_words(sx,x0)
+            store4_words(sx+16,x1)
+            store4_words(sx+32,x2)
+            store4_words(sx+48,x3)
+        }
+        if k+128 < width.to_u64() {
+            let src = offset+k+128
+            if fp4 {
+                scale = std.gpu.ld_g_u16(scales+(src>>4))
+                low = std.gpu.read4(w+(src>>1))
+            } else {
+                scale = std.gpu.read8(scales+(src>>5)).to_u16()
+                low = std.gpu.read4(w+src)
+                high = std.gpu.read4(w+src+16)
+            }
+            if ra < count {
+                x0 = std.gpu.read4(xp+k*2+256)
+                x1 = std.gpu.read4(xp+k*2+272)
+                x2 = std.gpu.read4(xp+k*2+288)
+                x3 = std.gpu.read4(xp+k*2+304)
+            }
+        }
+        std.gpu.sync()
+        for j in 0u32..8u32 {
+            let a = std.gpu.matrix_load4(aw+j*32)
+            let b = std.gpu.matrix_load4(ax+j*32)
+            d0 = mma_a(a,b,d0)
+            d1 = mma_b(a,b,d1)
+        }
+        std.gpu.sync()
+        k += 128
+    }
+    let factor = if fp4 { factors[key.to_u64()] } else { 1.0f32 }
+    let col = c0 + wr*16 + (lane>>2)
+    let m = wt*16 + 2*(t&3)
+    scatter(up,buf,out,m,count,col,d0,factor)
+    scatter(up,buf,out,m+8,count,col,d1,factor)
+}
+
+@kernel("blood_prompt_up4", max_threads: 256)
+pub fn prompt_up4(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_64(x,slots,w,scales,factors,out,true,true)
+}
+
+@kernel("blood_prompt_up8", max_threads: 256)
+pub fn prompt_up8(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_64(x,slots,w,scales,factors,out,true,false)
+}
+
+@kernel("blood_prompt_down4", max_threads: 256)
+pub fn prompt_down4(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_64(x,slots,w,scales,factors,out,false,true)
+}
+
+@kernel("blood_prompt_down8", max_threads: 256)
+pub fn prompt_down8(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_64(x,slots,w,scales,factors,out,false,false)
+}
+
+@kernel("blood_prompt_up4_short", max_threads: 256)
+pub fn prompt_up4_short(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_32(x,slots,w,scales,factors,out,true,true)
+}
+
+@kernel("blood_prompt_up8_short", max_threads: 256)
+pub fn prompt_up8_short(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_32(x,slots,w,scales,factors,out,true,false)
+}
+
+@kernel("blood_prompt_down4_short", max_threads: 256)
+pub fn prompt_down4_short(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_32(x,slots,w,scales,factors,out,false,true)
+}
+
+@kernel("blood_prompt_down8_short", max_threads: 256)
+pub fn prompt_down8_short(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    routed_32(x,slots,w,scales,factors,out,false,false)
+}
+
+@kernel("blood_prompt_sum", max_threads: 256)
+pub fn prompt_sum(x: std.gpu.Ptr<u16>, weights: std.gpu.Ptr<f32>, y: std.gpu.Ptr<f32>) {
+    let c = std.gpu.global_id_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    let v = 0.0f32
+    for j in 0u64..8u64 {
+        let mk = m*8 + j
+        v = std.gpu.fma_f32(weights[mk], expand16(x[mk*2304+c]), v)
+    }
+    y[m*2304+c] = std.gpu.round_bf16(v)
+}

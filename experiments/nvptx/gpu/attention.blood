@@ -1,0 +1,513 @@
+namespace lab
+
+// The key/value state has three live taps and eleven rollback slots.
+// A block owns one KV head. All rows read the old taps before the barrier.
+@device
+priv fn sample(p: std.gpu.Ptr<f32>, state: std.gpu.Ptr<f32>, width: u64, offset: u64,
+               c: u64, row: u64) -> f32 {
+    if row < 3 { state[row * 1024 + c] } else { p[(row - 3) * width + offset + c] }
+}
+
+@device
+priv fn history(p: std.gpu.Ptr<f32>, state: std.gpu.Ptr<f32>, width: u64,
+                offset: u64, c: u64, m: u64) -> (f32, f32, f32, f32) {
+    (sample(p, state, width, offset, c, m),
+     sample(p, state, width, offset, c, m + 1),
+     sample(p, state, width, offset, c, m + 2),
+     p[m * width + offset + c])
+}
+
+@device
+priv fn convolve(x: (f32, f32, f32, f32), w: std.gpu.Ptr<f32>, p: std.gpu.Ptr<f32>,
+                 dyn: u64, c: u64, full: u32) -> f32 {
+    if full != 0 {
+        let v = std.gpu.fma_f32(w[c] + p[dyn], x.3, 0.0)
+        v = std.gpu.fma_f32(w[1024 + c] + p[dyn + 1], x.2, v)
+        v = std.gpu.fma_f32(w[2048 + c] + p[dyn + 2], x.1, v)
+        v = std.gpu.fma_f32(w[3072 + c] + p[dyn + 3], x.0, v)
+        return std.gpu.round_bf16((v + x.3) * (1.0f32 / 3.0))
+    }
+    let i = c * 4
+    let v = std.gpu.fma_f32(w[i], x.0, w[i + 1] * x.1)
+    v = std.gpu.fma_f32(w[i + 2], x.2, v)
+    v = std.gpu.fma_f32(w[i + 3], x.3, v)
+    std.gpu.round_bf16((v + x.3) * 0.44721359549995793)
+}
+
+@device
+priv fn save_taps(x: (f32, f32, f32, f32), state: std.gpu.Ptr<f32>,
+                  c: u64, m: u64, rows: u32, record: u32) {
+    if record != 0 {
+        if m == 0 {
+            state[3072 + c] = x.0
+            state[4096 + c] = x.1
+            state[5120 + c] = x.2
+        }
+        state[(6 + m) * 1024 + c] = x.3
+    }
+    if m + 1 == rows.to_u64() {
+        state[c] = x.1
+        state[1024 + c] = x.2
+        state[2048 + c] = x.3
+    }
+}
+
+@device
+priv fn clip(total: f32, cap: f32) -> f32 {
+    let ratio = cap / (std.gpu.sqrt_rn_f32(total) + 1.0e-6)
+    if ratio < 1.0 { ratio } else { 1.0f32 }
+}
+
+@device
+priv fn squares(sm: u32) -> f32 {
+    (std.gpu.ld_s_f32(sm) + std.gpu.ld_s_f32(sm + 8)) +
+    (std.gpu.ld_s_f32(sm + 4) + std.gpu.ld_s_f32(sm + 12))
+}
+
+@kernel("blood_kv", max_threads: 1024)
+pub fn kv(p: std.gpu.Ptr<f32>, rows: u32, cols: u32, full: u32,
+          wk: std.gpu.Ptr<f32>, wv: std.gpu.Ptr<f32>, ks: std.gpu.Ptr<f32>, vs: std.gpu.Ptr<f32>,
+          keys: std.gpu.Ptr<u16>, values: std.gpu.Ptr<u16>, tags: std.gpu.Ptr<u64>, capacity: u32,
+          pos: std.gpu.Ptr<u64>, record: u32) {
+    let t = std.gpu.tid_x()
+    let m = (t >> 7).to_u64()
+    let h = std.gpu.bid_x().to_u64()
+    let c = h * 128 + (t & 127).to_u64()
+    let base = pos[0]
+    if full != 0 && base + rows.to_u64() > capacity.to_u64() { return }
+    let width = cols.to_u64()
+    let kh = history(p, ks, width, 6552, c, m)
+    let vh = history(p, vs, width, 7576, c, m)
+    let k = convolve(kh, wk, p, m * width + 8600 + h * 4, c, full)
+    let v = convolve(vh, wv, p, m * width + 8632 + h * 4, c, full)
+    let sm = std.gpu.smem_base() + (t >> 7) * 32
+    let sqk = warp_total(k * k)
+    let sqv = warp_total(v * v)
+    if (t & 31) == 0 {
+        let off = ((t >> 5) & 3) * 4
+        std.gpu.st_s_f32(sm + off, sqk)
+        std.gpu.st_s_f32(sm + 16 + off, sqv)
+    }
+    std.gpu.sync()
+    save_taps(kh, ks, c, m, rows, record)
+    save_taps(vh, vs, c, m, rows, record)
+    let factor = clip(squares(sm), 22.627416997969522)
+    let inv = std.gpu.rsqrt_f32(std.gpu.fma_f32(squares(sm + 16), 0.0078125, 1.0e-6))
+    let index = base + m
+    let slot = if full != 0 { index } else { index % capacity.to_u64() }
+    keys[slot * 1024 + c] = to_bits16(k * factor)
+    values[slot * 1024 + c] = to_bits16(v * inv)
+    if full == 0 && c == 0 { tags[slot] = index }
+}
+
+// Position scale for full attention. For r>1, normalize r to 2^e(1+x)
+// with 2/3 <= 1+x < 4/3. The polynomial and FMA order match the CUDA
+// 13.4 reference, tested at every position through 65,535.
+@device
+pub fn tau(pos: u64) -> f32 {
+    if pos < 8192 { return 1.0 }
+    let r = (pos + 1).to_f32() * 0.0001220703125
+    std.gpu.fma_f32(positive_log(r),0.1,1.0)
+}
+
+// Only takes positive, finite, normal inputs. The signed power of two
+// also covers the unit interval consumed by the sampler.
+@device
+pub fn positive_log(r: f32) -> f32 {
+    let e = (r.to_bits() - 0x3f2aaaabu32) & 0xff800000u32
+    let x = std.f32.from_bits(r.to_bits() - e) - 1.0
+    let a = std.gpu.fma_f32(x, std.f32.from_bits(0xbe055027u32), std.f32.from_bits(0x3e1039f6u32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0xbdf8cdccu32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0x3e0f2955u32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0xbe2ad8b9u32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0x3e4ced0bu32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0xbe7fff22u32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0x3eaaaa78u32))
+    a = std.gpu.fma_f32(a, x, std.f32.from_bits(0xbf000000u32))
+    let core = std.gpu.fma_f32(x * a, x, x)
+    std.gpu.fma_f32((e.to_i32() >> 23).to_f32(), std.f32.from_bits(0x3f317218u32), core)
+}
+
+@device
+priv fn apply_tau(x: f32, scale: f32, full: u32) -> f32 {
+    let y = std.gpu.round_bf16(x)
+    if full != 0 { std.gpu.round_bf16(y * scale) } else { y }
+}
+
+@kernel("blood_query", max_threads: 256)
+pub fn prepare_query(p: std.gpu.Ptr<f32>, cols: u32, full: u32, qs: std.gpu.Ptr<f32>,
+                     rs: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, pos: std.gpu.Ptr<u64>,
+                     ready: std.gpu.Ptr<f32>, logits: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let h = std.gpu.bid_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    let base = m * cols.to_u64()
+    let dest = m * 24 + h
+    let now = pos[0] + m
+    let scale = if full != 0 { tau(now) } else { 1.0f32 }
+    let sm = std.gpu.smem_base()
+    let v: f32 = 0.0
+    if t < 128 {
+        let d = h * 128 + t.to_u64()
+        v = p[base + d] * qs[d]
+        let sq = warp_total(v * v)
+        if (t & 31) == 0 { std.gpu.st_s_f32(sm + (t >> 5) * 4, sq) }
+    } else if t < 160 {
+        let j = t - 128
+        let d = h * 16 + j.to_u64()
+        let a = if j < 16 { p[base + 6144 + d] * rs[d] } else { 0.0f32 }
+        let s = clip(warp_total(a * a), 8.0)
+        if j < 16 { std.gpu.st_s_f32(sm + 16 + j * 4, apply_tau(a*s, scale, full)) }
+    }
+    std.gpu.sync()
+    if t < 128 {
+        let q = std.gpu.ld_s_f32(sm) + std.gpu.ld_s_f32(sm + 4) +
+                std.gpu.ld_s_f32(sm + 8) + std.gpu.ld_s_f32(sm + 12)
+        ready[dest * 128 + t.to_u64()] = apply_tau(v * clip(q, 22.627416997969522), scale, full) * 0.08838834764831845
+    }
+    let dist = t.to_u64()
+    while dist <= now && dist < 1024 {
+        let a: f32 = 0.0
+        for j in 0u32..16u32 {
+            let b = std.gpu.round_bf16(rel[j.to_u64() * 1024 + dist])
+            a = std.gpu.fma_f32(std.gpu.ld_s_f32(sm + 16 + j * 4), b, a)
+        }
+        logits[dest * 1024 + dist] = std.gpu.round_bf16(a)
+        dist += 256
+    }
+}
+
+// Eight disjoint key ranges per query head. Preserve the order of
+// the four warp accumulators inside each range, including ring holes.
+@kernel("blood_split_full", max_threads: 128)
+pub fn full_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
+              v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
+              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
+    split_attention(q, rel, k, v, tags, capacity, 1, pos, parts, sums)
+}
+
+@kernel("blood_split_ring", max_threads: 128)
+pub fn ring_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
+              v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
+              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
+    split_attention(q, rel, k, v, tags, capacity, 0, pos, parts, sums)
+}
+
+@device
+priv fn split_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
+              v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
+              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let warp = t >> 5
+    let lane = t & 31
+    let m = (std.gpu.bid_x() >> 3).to_u64()
+    let s = (std.gpu.bid_x() & 7).to_u64()
+    let h = std.gpu.bid_y().to_u64()
+    let query = m * 24 + h
+    let offset = query * 8 + s
+    let now = pos[0] + m
+    let n = if full != 0 || now < capacity.to_u64() { now + 1 } else { capacity.to_u64() }
+    let span = (n + 7) >> 3
+    let first = span * s
+    let end = if first + span < n { first + span } else { n }
+    if first >= end {
+        parts[offset * 128 + t.to_u64()] = 0.0
+        if t == 0 {
+            sums[offset * 2] = -1.0e38
+            sums[offset * 2 + 1] = 0.0
+        }
+        return
+    }
+    let iq = query * 128 + lane.to_u64() * 4
+    let qv = (q[iq], q[iq + 1], q[iq + 2], q[iq + 3])
+    let head = (h / 3) * 32 + lane.to_u64()
+    let acc = (-1.0e38f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let j = first + warp.to_u64()
+    if full != 0 {
+        while j + 12 < end {
+            let i0 = (j + 0) * 256 + head
+            let k0 = k[i0]
+            let v0 = v[i0]
+            let i1 = (j + 4) * 256 + head
+            let k1 = k[i1]
+            let v1 = v[i1]
+            let i2 = (j + 8) * 256 + head
+            let k2 = k[i2]
+            let v2 = v[i2]
+            let i3 = (j + 12) * 256 + head
+            let k3 = k[i3]
+            let v3 = v[i3]
+            let d0 = now - j - 0
+            let b0 = if d0 < 1024 { rel[query * 1024 + d0] } else { 0.0f32 }
+            let d1 = now - j - 4
+            let b1 = if d1 < 1024 { rel[query * 1024 + d1] } else { 0.0f32 }
+            let d2 = now - j - 8
+            let b2 = if d2 < 1024 { rel[query * 1024 + d2] } else { 0.0f32 }
+            let d3 = now - j - 12
+            let b3 = if d3 < 1024 { rel[query * 1024 + d3] } else { 0.0f32 }
+            let dot0 = score(qv, k0) + b0
+            let dot1 = score(qv, k1) + b1
+            let dot2 = score(qv, k2) + b2
+            let dot3 = score(qv, k3) + b3
+            acc = extend(acc, dot0, v0)
+            acc = extend(acc, dot1, v1)
+            acc = extend(acc, dot2, v2)
+            acc = extend(acc, dot3, v3)
+            j += 16
+        }
+    } else {
+        // A sliding window holds up to 2,048 entries, hence at most
+        // 256 tags per range. Reuse the reduction workspace for bias.
+        let shared = std.gpu.smem_base()
+        for off in 0u32..2u32 {
+            let r = t + off * 128
+            if first + r.to_u64() < end {
+                let kp = tags[first + r.to_u64()]
+                let valid = kp <= now && now - kp < 1024
+                let bias = if valid { rel[query * 1024 + now - kp] } else { 0.0f32 }
+                std.gpu.st_s_u32(shared + r*8, if valid { 1u32 } else { 0u32 })
+                std.gpu.st_s_f32(shared + r*8 + 4, bias)
+            }
+        }
+        std.gpu.sync()
+        while j + 12 < end {
+            let a0 = shared + (j-first).to_u32()*8 + 0
+            let load0 = std.gpu.ld_s_u32(a0) != 0
+            let b0 = std.gpu.ld_s_f32(a0 + 4)
+            let a1 = shared + (j-first).to_u32()*8 + 32
+            let load1 = std.gpu.ld_s_u32(a1) != 0
+            let b1 = std.gpu.ld_s_f32(a1 + 4)
+            let a2 = shared + (j-first).to_u32()*8 + 64
+            let load2 = std.gpu.ld_s_u32(a2) != 0
+            let b2 = std.gpu.ld_s_f32(a2 + 4)
+            let a3 = shared + (j-first).to_u32()*8 + 96
+            let load3 = std.gpu.ld_s_u32(a3) != 0
+            let b3 = std.gpu.ld_s_f32(a3 + 4)
+            let i0 = (j + 0) * 256 + head
+            let k0 = if load0 { k[i0] } else { 0u64 }
+            let v0 = if load0 { v[i0] } else { 0u64 }
+            let i1 = (j + 4) * 256 + head
+            let k1 = if load1 { k[i1] } else { 0u64 }
+            let v1 = if load1 { v[i1] } else { 0u64 }
+            let i2 = (j + 8) * 256 + head
+            let k2 = if load2 { k[i2] } else { 0u64 }
+            let v2 = if load2 { v[i2] } else { 0u64 }
+            let i3 = (j + 12) * 256 + head
+            let k3 = if load3 { k[i3] } else { 0u64 }
+            let v3 = if load3 { v[i3] } else { 0u64 }
+            let dot0 = if load0 { score(qv, k0) + b0 } else { 0.0f32 }
+            let dot1 = if load1 { score(qv, k1) + b1 } else { 0.0f32 }
+            let dot2 = if load2 { score(qv, k2) + b2 } else { 0.0f32 }
+            let dot3 = if load3 { score(qv, k3) + b3 } else { 0.0f32 }
+            if load0 { acc = extend(acc, dot0, v0) }
+            if load1 { acc = extend(acc, dot1, v1) }
+            if load2 { acc = extend(acc, dot2, v2) }
+            if load3 { acc = extend(acc, dot3, v3) }
+            j += 16
+        }
+        std.gpu.sync()
+    }
+    while j < end {
+        let kp = if full != 0 { j } else { tags[j] }
+        if full != 0 || (kp <= now && now - kp < 1024) {
+            let i = j * 256 + head
+            let bias = if now - kp < 1024 { rel[query * 1024 + now - kp] } else { 0.0f32 }
+            let key = k[i]
+            let value = v[i]
+            acc = extend(acc, score(qv, key) + bias, value)
+        }
+        j += 4
+    }
+    let sm = std.gpu.smem_base()
+    if lane == 0 {
+        std.gpu.st_s_f32(sm + warp*4, acc.0)
+        std.gpu.st_s_f32(sm + 16 + warp*4, acc.1)
+    }
+    let dst = sm + 32 + t * 16
+    std.gpu.st_s_f32(dst, acc.2)
+    std.gpu.st_s_f32(dst + 4, acc.3)
+    std.gpu.st_s_f32(dst + 8, acc.4)
+    std.gpu.st_s_f32(dst + 12, acc.5)
+    std.gpu.sync()
+    let peak = -1.0e38f32
+    for w in 0u32..4u32 {
+        let a = std.gpu.ld_s_f32(sm + w * 4)
+        if a > peak && std.gpu.ld_s_f32(sm + 16 + w*4) > 0.0 { peak = a }
+    }
+    let mass: f32 = 0.0
+    let num: f32 = 0.0
+    for w in 0u32..4u32 {
+        let total = std.gpu.ld_s_f32(sm + 16 + w*4)
+        if total > 0.0 {
+            let scale = weight(std.gpu.ld_s_f32(sm + w*4) - peak)
+            let item = std.gpu.ld_s_f32(sm + 32 + w*512 + t*4)
+            mass = std.gpu.fma_f32(total, scale, mass)
+            num = std.gpu.fma_f32(item, scale, num)
+        }
+    }
+    parts[offset * 128 + t.to_u64()] = num
+    if t == 0 {
+        sums[offset * 2] = peak
+        sums[offset * 2 + 1] = mass
+    }
+}
+
+@kernel("blood_combine", max_threads: 128)
+pub fn combine(p: std.gpu.Ptr<f32>, cols: u32, parts: std.gpu.Ptr<f32>,
+               sums: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    let t = std.gpu.tid_x().to_u64()
+    let h = std.gpu.bid_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    let query = m * 24 + h
+    let sink = p[m * cols.to_u64() + 6528 + h]
+    let gate = p[m * cols.to_u64() + 3072 + h * 128 + t]
+    let base = query * 8
+    let item0 = parts[(base + 0) * 128 + t]
+    let a0 = sums[base * 2 + 0]
+    let m0 = sums[base * 2 + 1]
+    let item1 = parts[(base + 1) * 128 + t]
+    let a1 = sums[base * 2 + 2]
+    let m1 = sums[base * 2 + 3]
+    let item2 = parts[(base + 2) * 128 + t]
+    let a2 = sums[base * 2 + 4]
+    let m2 = sums[base * 2 + 5]
+    let item3 = parts[(base + 3) * 128 + t]
+    let a3 = sums[base * 2 + 6]
+    let m3 = sums[base * 2 + 7]
+    let item4 = parts[(base + 4) * 128 + t]
+    let a4 = sums[base * 2 + 8]
+    let m4 = sums[base * 2 + 9]
+    let item5 = parts[(base + 5) * 128 + t]
+    let a5 = sums[base * 2 + 10]
+    let m5 = sums[base * 2 + 11]
+    let item6 = parts[(base + 6) * 128 + t]
+    let a6 = sums[base * 2 + 12]
+    let m6 = sums[base * 2 + 13]
+    let item7 = parts[(base + 7) * 128 + t]
+    let a7 = sums[base * 2 + 14]
+    let m7 = sums[base * 2 + 15]
+    let peak = sink
+    if m0 > 0.0 && a0 > peak { peak = a0 }
+    if m1 > 0.0 && a1 > peak { peak = a1 }
+    if m2 > 0.0 && a2 > peak { peak = a2 }
+    if m3 > 0.0 && a3 > peak { peak = a3 }
+    if m4 > 0.0 && a4 > peak { peak = a4 }
+    if m5 > 0.0 && a5 > peak { peak = a5 }
+    if m6 > 0.0 && a6 > peak { peak = a6 }
+    if m7 > 0.0 && a7 > peak { peak = a7 }
+    let mass = weight(sink - peak)
+    let num: f32 = 0.0
+    let scale0 = if m0 > 0.0 { weight(a0 - peak) } else { 0.0f32 }
+    let scale1 = if m1 > 0.0 { weight(a1 - peak) } else { 0.0f32 }
+    let scale2 = if m2 > 0.0 { weight(a2 - peak) } else { 0.0f32 }
+    let scale3 = if m3 > 0.0 { weight(a3 - peak) } else { 0.0f32 }
+    let scale4 = if m4 > 0.0 { weight(a4 - peak) } else { 0.0f32 }
+    let scale5 = if m5 > 0.0 { weight(a5 - peak) } else { 0.0f32 }
+    let scale6 = if m6 > 0.0 { weight(a6 - peak) } else { 0.0f32 }
+    let scale7 = if m7 > 0.0 { weight(a7 - peak) } else { 0.0f32 }
+    mass = std.gpu.fma_f32(m0, scale0, mass)
+    num = std.gpu.fma_f32(item0, scale0, num)
+    mass = std.gpu.fma_f32(m1, scale1, mass)
+    num = std.gpu.fma_f32(item1, scale1, num)
+    mass = std.gpu.fma_f32(m2, scale2, mass)
+    num = std.gpu.fma_f32(item2, scale2, num)
+    mass = std.gpu.fma_f32(m3, scale3, mass)
+    num = std.gpu.fma_f32(item3, scale3, num)
+    mass = std.gpu.fma_f32(m4, scale4, mass)
+    num = std.gpu.fma_f32(item4, scale4, num)
+    mass = std.gpu.fma_f32(m5, scale5, mass)
+    num = std.gpu.fma_f32(item5, scale5, num)
+    mass = std.gpu.fma_f32(m6, scale6, mass)
+    num = std.gpu.fma_f32(item6, scale6, num)
+    mass = std.gpu.fma_f32(m7, scale7, mass)
+    num = std.gpu.fma_f32(item7, scale7, num)
+    let sigmoid = 1.0f32 / (1.0 + route_exp(-gate))
+    out[query * 128 + t] = to_bits16(std.gpu.round_bf16(num / mass) * sigmoid)
+}
+
+// Prompt batches write all rows before a separate kernel advances the taps.
+// This path sums warp totals in index order, unlike speculative decoding.
+@device
+priv fn sequential_squares(sm: u32) -> f32 {
+    std.gpu.ld_s_f32(sm) + std.gpu.ld_s_f32(sm+4) +
+    std.gpu.ld_s_f32(sm+8) + std.gpu.ld_s_f32(sm+12)
+}
+
+@kernel("blood_prompt_kv", max_threads: 128)
+pub fn prompt_kv(p: std.gpu.Ptr<f32>, rows: u32, cols: u32, full: u32,
+          wk: std.gpu.Ptr<f32>, wv: std.gpu.Ptr<f32>, ks: std.gpu.Ptr<f32>, vs: std.gpu.Ptr<f32>,
+          keys: std.gpu.Ptr<u16>, values: std.gpu.Ptr<u16>, tags: std.gpu.Ptr<u64>, capacity: u32,
+          pos: std.gpu.Ptr<u64>) {
+    let t = std.gpu.tid_x()
+    let m = std.gpu.bid_y().to_u64()
+    let h = std.gpu.bid_x().to_u64()
+    let c = h * 128 + (t & 127).to_u64()
+    let base = pos[0]
+    if full != 0 && base + rows.to_u64() > capacity.to_u64() { return }
+    let width = cols.to_u64()
+    let kh = history(p, ks, width, 6552, c, m)
+    let vh = history(p, vs, width, 7576, c, m)
+    let k = convolve(kh, wk, p, m * width + 8600 + h * 4, c, full)
+    let v = convolve(vh, wv, p, m * width + 8632 + h * 4, c, full)
+    let sm = std.gpu.smem_base()
+    let sqk = warp_total(k * k)
+    let sqv = warp_total(v * v)
+    if (t & 31) == 0 {
+        let off = ((t >> 5) & 3) * 4
+        std.gpu.st_s_f32(sm + off, sqk)
+        std.gpu.st_s_f32(sm + 16 + off, sqv)
+    }
+    std.gpu.sync()
+    let factor = clip(sequential_squares(sm), 22.627416997969522)
+    let inv = std.gpu.rsqrt_f32(std.gpu.fma_f32(sequential_squares(sm + 16), 0.0078125, 1.0e-6))
+    let index = base + m
+    let slot = if full != 0 { index } else { index % capacity.to_u64() }
+    keys[slot * 1024 + c] = to_bits16(k * factor)
+    values[slot * 1024 + c] = to_bits16(v * inv)
+    if full == 0 && c == 0 { tags[slot] = index }
+}
+
+@kernel("blood_prompt_kv_state", max_threads: 128)
+pub fn prompt_kv_state(p: std.gpu.Ptr<f32>, rows: u32, cols: u32, ks: std.gpu.Ptr<f32>,
+                       vs: std.gpu.Ptr<f32>, cursor: u64) {
+    let c = std.gpu.global_id_x().to_u64()
+    let start = active(rows,cursor)-3
+    for j in 0u64..3u64 {
+        let i = (start+j)*cols.to_u64()+c
+        ks[j*1024+c] = p[i+6552]
+        vs[j*1024+c] = p[i+7576]
+    }
+}
+
+@kernel("blood_prompt_query", max_threads: 160)
+pub fn prompt_query(p: std.gpu.Ptr<f32>, cols: u32, full: u32, qs: std.gpu.Ptr<f32>,
+                     rs: std.gpu.Ptr<f32>, pos: std.gpu.Ptr<u64>,
+                     ready: std.gpu.Ptr<u16>, r: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let h = std.gpu.bid_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    let base = m * cols.to_u64()
+    let dest = m * 24 + h
+    let now = pos[0] + m
+    let scale = if full != 0 { tau(now) } else { 1.0f32 }
+    let sm = std.gpu.smem_base()
+    let v: f32 = 0.0
+    if t < 128 {
+        let d = h * 128 + t.to_u64()
+        v = p[base + d] * qs[d]
+        let sq = warp_total(v * v)
+        if (t & 31) == 0 { std.gpu.st_s_f32(sm + (t >> 5) * 4, sq) }
+    } else if t < 160 {
+        let j = t - 128
+        let d = h * 16 + j.to_u64()
+        let a = if j < 16 { p[base + 6144 + d] * rs[d] } else { 0.0f32 }
+        let s = clip(warp_total(a * a), 8.0)
+        if j < 16 { r[dest*16 + j.to_u64()] = apply_tau(a*s, scale, full) }
+    }
+    std.gpu.sync()
+    if t < 128 {
+        let q = std.gpu.ld_s_f32(sm) + std.gpu.ld_s_f32(sm + 4) +
+                std.gpu.ld_s_f32(sm + 8) + std.gpu.ld_s_f32(sm + 12)
+        ready[dest * 128 + t.to_u64()] = to_bits16(apply_tau(v * clip(q, 22.627416997969522), scale, full))
+    }
+}

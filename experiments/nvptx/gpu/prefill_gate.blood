@@ -1,0 +1,187 @@
+namespace lab
+
+// Projection of one 32-token slab onto 16 gate features or experts.
+// Two 48 x (64+4) word stages allow the next slab to arrive while
+// the current one feeds the Tensor Cores. One thread copies six vectors.
+@device
+priv fn stage_gates(buf: u32, w: u64, x: u64, width: u32, offset: u32, live: u32) {
+    let t = std.gpu.tid_x()
+    for i in 0u32..6u32 {
+        let row = (t >> 4) + i*8
+        let col = t & 15
+        let src = if row < 16 { w + (row*width*2).to_u64() }
+                  else if row < live+16 { x + ((row-16)*width*2).to_u64() }
+                  else { x }
+        std.gpu.copy_async16(buf + row*272 + col*16, src + (offset*2 + col*16).to_u64())
+    }
+    std.gpu.copy_commit()
+}
+
+@device
+priv fn gate_slab(x: u64, w: u64, width: u32, live: u32) -> (f32, f32, f32, f32) {
+    let t = std.gpu.tid_x()
+    let warp = t >> 5
+    let lane = t & 31
+    let sm = std.gpu.smem_base()
+    let a = (lane & 15) * 272 + (lane >> 4) * 16
+    let b = (16 + 8*warp + (lane >> 2)) * 272 + (t & 3) * 4
+    let d = (0.0f32,0.0f32,0.0f32,0.0f32)
+    stage_gates(sm, w, x, width, 0, live)
+    let k = 0u32
+    while k < width {
+        let slot = (k >> 7) & 1
+        if k + 128 < width {
+            stage_gates(sm + (1-slot)*13056, w, x, width, k+128, live)
+            std.gpu.copy_wait_one()
+        } else { std.gpu.copy_wait() }
+        std.gpu.sync()
+        for i in 0u32..8u32 {
+            let buf = sm + slot*13056 + i*32
+            let f = std.gpu.matrix_load4(buf + a)
+            d = std.gpu.mma_m16n8k16_bf16(f.0, f.1, f.2, f.3,
+                    std.gpu.ld_s_u32(buf+b), std.gpu.ld_s_u32(buf+b+16), d.0, d.1, d.2, d.3)
+        }
+        std.gpu.sync()
+        k += 128
+    }
+    d
+}
+
+@kernel("blood_prompt_down", max_threads: 128)
+pub fn prompt_down(x: u64, w: u64, rows: u32, y: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let first = std.gpu.bid_y() * 32
+    let group = std.gpu.bid_x() >> 2
+    let channel = (std.gpu.bid_x() & 3) * 16
+    let src = x + (group*rows+first).to_u64()*9216
+    let weights = w + (group*64+channel).to_u64()*9216
+    let d = gate_slab(src, weights, 4608, rows-first)
+    let m = first + (t >> 5)*8 + 2*(t & 3)
+    let c = channel + ((t >> 2) & 7)
+    let i = ((group*rows + m)*64 + c).to_u64()
+    if m < rows {
+        y[i] = std.gpu.round_bf16(d.0)
+        y[i+8] = std.gpu.round_bf16(d.2)
+    }
+    if m+1 < rows {
+        y[i+64] = std.gpu.round_bf16(d.1)
+        y[i+72] = std.gpu.round_bf16(d.3)
+    }
+}
+
+@device
+priv fn logistic(v: f32) -> f32 { 1.0f32 / (1.0 + route_exp(-v)) }
+
+@kernel("blood_prompt_route", max_threads: 128)
+pub fn prompt_route(x: u64, w: u64, rows: u32, bias: std.gpu.Ptr<f32>, values: std.gpu.Ptr<f32>,
+                    scores: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let first = std.gpu.bid_y() * 32
+    let channel = std.gpu.bid_x() * 16
+    let d = gate_slab(x + first.to_u64()*4608, w + channel.to_u64()*4608, 2304, rows-first)
+    let m = first + (t >> 5)*8 + 2*(t & 3)
+    let c = (channel + ((t >> 2) & 7)).to_u64()
+    let i = m.to_u64()*128 + c
+    let a = bias[c]
+    let b = bias[c+8]
+    if m < rows {
+        let v = logistic(d.0)
+        let z = logistic(d.2)
+        values[i] = v
+        values[i+8] = z
+        scores[i] = v+a
+        scores[i+8] = z+b
+    }
+    if m+1 < rows {
+        let v = logistic(d.1)
+        let z = logistic(d.3)
+        values[i+128] = v
+        values[i+136] = z
+        scores[i+128] = v+a
+        scores[i+136] = z+b
+    }
+}
+
+@device
+priv fn apply_one(h: std.gpu.Ptr<f32>, shared: u32, message: std.gpu.Ptr<f32>,
+                  rows: u32, group: u32, row: u32, col: u32, f: f32, g: f32, out: std.gpu.Ptr<f32>) {
+    let i = ((group*rows + row)*2304 + col).to_u64()
+    let j = if shared != 0 { (row*2304+col).to_u64() } else { i }
+    out[i] = std.gpu.fma_f32(1.0 - limited(f,1.0), h[j], limited(g,1.0)*message[i])
+}
+
+@device
+priv fn gate_vec(src: u64, dst: u32) {
+    let a = std.gpu.ld_v4_f32(src)
+    std.gpu.store_shared4(dst,std.gpu.tf32_rna(a.0),std.gpu.tf32_rna(a.1),
+                          std.gpu.tf32_rna(a.2),std.gpu.tf32_rna(a.3))
+}
+
+@device
+priv fn gate_mul(a: u32, b: u32, v: (f32,f32,f32,f32)) -> (f32,f32,f32,f32) {
+    std.gpu.mma_m16n8k8_tf32(std.gpu.ld_s_u32(a),std.gpu.ld_s_u32(a+2176),
+        std.gpu.ld_s_u32(a+16),std.gpu.ld_s_u32(a+2192),
+        std.gpu.ld_s_u32(b),std.gpu.ld_s_u32(b+16),v.0,v.1,v.2,v.3)
+}
+
+// Convert each 64-wide vector once per block. Every warp consumes
+// 16 channels x 16 rows, using the same rounding as the CUDA baseline.
+@kernel("blood_prompt_apply", max_threads: 256)
+pub fn prompt_apply(h: std.gpu.Ptr<f32>, shared: u32, msg: std.gpu.Ptr<f32>, x: u64,
+                    rows: u32, forget: u64, gain: u64, out: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let sm = std.gpu.smem_base()
+    let first = std.gpu.bid_y()*64
+    let group = std.gpu.bid_x()/72
+    let channel = (std.gpu.bid_x()%72)*32
+    let wr = (t>>5)/4
+    let wt = (t>>5)%4
+    let g = (t>>2)&7
+    let lane = t&3
+    let row_w = t/8
+    let col_w = (t%8)*32
+    let row_x = t/4
+    let col_x = (t%4)*64
+    let wi = ((group*2304+channel+row_w)*256+col_w).to_u64()
+    let xi = ((group*rows+(if first+row_x < rows { first+row_x } else { 0u32 }))*256+col_x).to_u64()
+    let sw = sm+row_w*272+col_w
+    let sx = sm+17408+row_x*272+col_x
+    for j in 0u32..4u32 { gate_vec(x+xi+j.to_u64()*16,sx+j*16) }
+    for j in 0u32..2u32 {
+        gate_vec(forget+wi+j.to_u64()*16,sw+j*16)
+        gate_vec(gain+wi+j.to_u64()*16,sw+8704+j*16)
+    }
+    std.gpu.sync()
+    let aw = sm+(wr*16+g)*272+lane*4
+    let ax = sm+17408+(wt*16+g)*272+lane*4
+    let f = (0.0f32,0.0f32,0.0f32,0.0f32)
+    let f1 = f
+    let z = f
+    let z1 = f
+    for j in 0u32..8u32 {
+        f = gate_mul(aw+j*32,ax+j*32,f)
+        f1 = gate_mul(aw+j*32,ax+2176+j*32,f1)
+    }
+    for j in 0u32..8u32 {
+        z = gate_mul(aw+8704+j*32,ax+j*32,z)
+        z1 = gate_mul(aw+8704+j*32,ax+2176+j*32,z1)
+    }
+    let m = first+wt*16+2*lane
+    let c = channel+wr*16+g
+    if m+0 < rows {
+        apply_one(h,shared,msg,rows,group,m+0,c+0,f.0,z.0,out)
+        apply_one(h,shared,msg,rows,group,m+0,c+8,f.2,z.2,out)
+    }
+    if m+1 < rows {
+        apply_one(h,shared,msg,rows,group,m+1,c+0,f.1,z.1,out)
+        apply_one(h,shared,msg,rows,group,m+1,c+8,f.3,z.3,out)
+    }
+    if m+8 < rows {
+        apply_one(h,shared,msg,rows,group,m+8,c+0,f1.0,z1.0,out)
+        apply_one(h,shared,msg,rows,group,m+8,c+8,f1.2,z1.2,out)
+    }
+    if m+9 < rows {
+        apply_one(h,shared,msg,rows,group,m+9,c+0,f1.1,z1.1,out)
+        apply_one(h,shared,msg,rows,group,m+9,c+8,f1.3,z1.3,out)
+    }
+}

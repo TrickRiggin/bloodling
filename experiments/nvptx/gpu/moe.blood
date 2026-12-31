@@ -1,0 +1,258 @@
+namespace lab
+
+// Group unique experts by their first active top-8 slot. The assignments
+// in a row are distinct. At most eight slots per expert can contribute.
+// The first 64 words hold counts, the following 512 hold slot indices.
+// A warp owns a routing slot. Two simultaneous prefix sums rank
+// matches in the first and last 32 entries. Only the earliest matching
+// slot writes the list. All the later slots get zero work.
+@kernel("blood_groups", max_threads: 256)
+pub fn groups(ids: std.gpu.Ptr<u32>, rows: u32, slots: std.gpu.Ptr<u32>) {
+    let i = std.gpu.global_id_x() >> 5
+    let n = rows * 8
+    let lane = std.gpu.tid_x() & 31
+    let j = 31 - lane
+    let key = ids[i.to_u64()]
+    let lo = j < n && ids[j.to_u64()] == key
+    let hi = j + 32 < n && ids[j.to_u64() + 32] == key
+    let a = if lo { 1u32 } else { 0u32 }
+    let b = if hi { 1u32 } else { 0u32 }
+    let d = 1u32
+    while d <= 16 {
+        let u = std.gpu.shfl_down_u32(a, d)
+        let v = std.gpu.shfl_down_u32(b, d)
+        if j >= d { a += u; b += v }
+        d *= 2
+    }
+    let first = std.gpu.shfl_xor_u32(a, lane)
+    b += first
+    let own = if i < 32 { a } else { b }
+    let count = std.gpu.shfl_xor_u32(own, j ^ (i & 31))
+    if count != 1 {
+        if lane == 0 { slots[i.to_u64()] = 0 }
+        return
+    }
+    if lane == 0 { slots[i.to_u64()] = if b > 8 { 8u32 } else { b } }
+    let base = 64 + i.to_u64() * 8
+    if lo && a <= 8 { slots[base + a.to_u64() - 1] = j }
+    if hi && b <= 8 { slots[base + b.to_u64() - 1] = j + 32 }
+}
+
+@device
+priv fn dot4(a: u32, b: u32, sa: u32, sb: u32, x: u32, y: u32,
+             acc: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    std.gpu.mma_m16n8k16_bf16(
+        std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2(a.to_u16()), sa),
+        std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2(b.to_u16()), sb),
+        std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2((a >> 8).to_u16()), sa),
+        std.gpu.mul_bf16x2(std.gpu.e2m1x2_to_bf16x2((b >> 8).to_u16()), sb),
+        x, y, acc.0, acc.1, acc.2, acc.3)
+}
+
+@device
+priv fn dot8(a: u32, b: u32, sa: u32, sb: u32, x: u32, y: u32,
+             acc: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    std.gpu.mma_m16n8k16_bf16(
+        std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2(a.to_u16()), sa),
+        std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2(b.to_u16()), sb),
+        std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2((a >> 16).to_u16()), sa),
+        std.gpu.mul_bf16x2(std.gpu.e4m3x2_to_bf16x2((b >> 16).to_u16()), sb),
+        x, y, acc.0, acc.1, acc.2, acc.3)
+}
+
+@device
+pub fn duplicate(b: u32) -> u32 {
+    (b & 65535) | (b << 16)
+}
+
+@device
+pub fn ue8(b: u8) -> u32 {
+    let scale = if b == 0 { 64u32 } else if b == 255 { 0x7fc0u32 } else { b.to_u32() << 7 }
+    duplicate(scale)
+}
+
+@device
+priv fn rounded_bits(x: f32) -> u16 { (std.gpu.round_bf16(x).to_bits() >> 16).to_u16() }
+
+// Each expert owns 2,304 rows, for both interleaved gate/up and down.
+// Each warp handles 128 channels (four lanes of 32 elements per row).
+@device
+priv fn expert(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+               w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>,
+               up: bool, nv4: bool, one: bool) {
+    let block = std.gpu.bid_x()
+    let tile = block % 144
+    let slot = (block / 144).to_u64()
+    let count = if one { 1u32 } else { slots[slot] }
+    if count == 0 { return }
+    let e = ids[slot]
+    let tid = std.gpu.tid_x()
+    let warp = tid >> 5
+    let g = (tid >> 2) & 7
+    let c = warp * 4 + (tid & 3)
+    let width = if up { 72u32 } else { 36u32 }
+    let a = ((e * 2304 + tile * 16 + g) * width + c).to_u64()
+    let b = a + 8 * width.to_u64()
+    let input_slot = if one { slot.to_u32() } else if g < count { slots[64 + slot * 8 + g.to_u64()] } else { 0u32 }
+    let row = if up { input_slot >> 3 } else { input_slot }
+    let addr = x + (row * width + c).to_u64() * 64
+    let x0 = std.gpu.ld_v4_u32(addr)
+    let x1 = std.gpu.ld_v4_u32(addr + 16)
+    let x2 = std.gpu.ld_v4_u32(addr + 32)
+    let x3 = std.gpu.ld_v4_u32(addr + 48)
+    let d: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    if nv4 {
+        let q = std.gpu.ld_v4_u32(w + a * 16)
+        let r = std.gpu.ld_v4_u32(w + b * 16)
+        let sa = std.gpu.e4m3x2_to_bf16x2(std.gpu.ld_g_u16(scales + a * 2))
+        let sb = std.gpu.e4m3x2_to_bf16x2(std.gpu.ld_g_u16(scales + b * 2))
+        let s = duplicate(sa)
+        let t = duplicate(sb)
+        let u = duplicate(sa >> 16)
+        let v = duplicate(sb >> 16)
+        d = dot4(q.0, r.0, s, t, x0.0, x0.1, d)
+        d = dot4(q.0 >> 16, r.0 >> 16, s, t, x0.2, x0.3, d)
+        d = dot4(q.1, r.1, s, t, x1.0, x1.1, d)
+        d = dot4(q.1 >> 16, r.1 >> 16, s, t, x1.2, x1.3, d)
+        d = dot4(q.2, r.2, u, v, x2.0, x2.1, d)
+        d = dot4(q.2 >> 16, r.2 >> 16, u, v, x2.2, x2.3, d)
+        d = dot4(q.3, r.3, u, v, x3.0, x3.1, d)
+        d = dot4(q.3 >> 16, r.3 >> 16, u, v, x3.2, x3.3, d)
+    } else {
+        let q0 = std.gpu.ld_v4_u32(w + a * 32)
+        let q1 = std.gpu.ld_v4_u32(w + a * 32 + 16)
+        let r0 = std.gpu.ld_v4_u32(w + b * 32)
+        let r1 = std.gpu.ld_v4_u32(w + b * 32 + 16)
+        let s = ue8(std.gpu.ld_g_u8(scales + a))
+        let t = ue8(std.gpu.ld_g_u8(scales + b))
+        d = dot8(q0.0, r0.0, s, t, x0.0, x0.1, d)
+        d = dot8(q0.1, r0.1, s, t, x0.2, x0.3, d)
+        d = dot8(q0.2, r0.2, s, t, x1.0, x1.1, d)
+        d = dot8(q0.3, r0.3, s, t, x1.2, x1.3, d)
+        d = dot8(q1.0, r1.0, s, t, x2.0, x2.1, d)
+        d = dot8(q1.1, r1.1, s, t, x2.2, x2.3, d)
+        d = dot8(q1.2, r1.2, s, t, x3.0, x3.1, d)
+        d = dot8(q1.3, r1.3, s, t, x3.2, x3.3, d)
+    }
+    let buf = std.gpu.smem_base()
+    let ptr = buf + warp * 512 + (tid & 31) * 8
+    std.gpu.st_s_f32(ptr, d.0)
+    std.gpu.st_s_f32(ptr + 4, d.1)
+    std.gpu.st_s_f32(ptr + 256, d.2)
+    std.gpu.st_s_f32(ptr + 260, d.3)
+    std.gpu.sync()
+    let tok = if up { tid >> 3 } else { tid >> 4 }
+    if tok >= count { return }
+    let mk = if one { slot } else { slots[64 + slot * 8 + tok.to_u64()].to_u64() }
+    let factor = if nv4 { factors[e.to_u64()] } else { 1.0f32 }
+    if up {
+        let col = tid & 7
+        let p = buf + (col * 16 + tok) * 4
+        let sg: f32 = 0.0
+        let su: f32 = 0.0
+        for i in 0u32..18u32 {
+            sg += std.gpu.ld_s_f32(p + i * 512)
+            su += std.gpu.ld_s_f32(p + i * 512 + 32)
+        }
+        let gate = std.gpu.round_bf16(sg * factor)
+        let val = std.gpu.round_bf16(su * factor)
+        let sig = 1.0f32 / (1.0 + route_exp(-gate))
+        let act = limited(gate, 4.0) * sig * limited(val, 25.0)
+        out[mk * 1152 + (tile * 8 + col).to_u64()] = rounded_bits(act)
+    } else {
+        let col = tid & 15
+        let p = buf + (col * 8 + tok) * 4
+        let v: f32 = 0.0
+        for i in 0u32..9u32 { v += std.gpu.ld_s_f32(p + i * 512) }
+        out[mk * 2304 + (tile * 16 + col).to_u64()] = rounded_bits(v * factor)
+    }
+}
+
+@kernel("blood_up4", max_threads: 576)
+pub fn up4(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, true, true, false)
+}
+
+@kernel("blood_down4", max_threads: 288)
+pub fn down4(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, false, true, false)
+}
+
+@kernel("blood_up8", max_threads: 576)
+pub fn up8(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, true, false, false)
+}
+
+@kernel("blood_down8", max_threads: 288)
+pub fn down8(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, false, false, false)
+}
+
+// A single request already has eight distinct experts. Avoid grouping,
+// table loads and the extra launch for one-row decode.
+@kernel("blood_up4_single", max_threads: 576)
+pub fn up4_single(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, true, true, true)
+}
+
+@kernel("blood_down4_single", max_threads: 288)
+pub fn down4_single(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, false, true, true)
+}
+
+@kernel("blood_up8_single", max_threads: 576)
+pub fn up8_single(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, true, false, true)
+}
+
+@kernel("blood_down8_single", max_threads: 288)
+pub fn down8_single(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
+            w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>) {
+    expert(x, ids, slots, w, scales, factors, out, false, false, true)
+}
+
+// Combine the eight selected experts, then update the four-tap
+// convolution in order, including speculative rollback history.
+@kernel("blood_sum_conv", max_threads: 64)
+pub fn sum_conv(tmp: std.gpu.Ptr<u16>, rows: u32, weights: std.gpu.Ptr<f32>, filter: u64,
+                state: std.gpu.Ptr<f32>, record: u32, out: std.gpu.Ptr<f32>) {
+    let c = std.gpu.global_id_x().to_u64()
+    let a = state[c]
+    let b = state[2304 + c]
+    let d = state[4608 + c]
+    if record != 0 {
+        state[6912 + c] = a
+        state[9216 + c] = b
+        state[11520 + c] = d
+    }
+    let tap = std.gpu.ld_v4_f32(filter + c * 16)
+    let m = 0u64
+    while m < rows.to_u64() {
+        let sum: f32 = 0.0
+        for k in 0u64..8u64 {
+            let mk = m * 8 + k
+            let v = std.f32.from_bits(tmp[mk * 2304 + c].to_u32() << 16)
+            sum = std.gpu.fma_f32(weights[mk], v, sum)
+        }
+        let n = std.gpu.round_bf16(sum)
+        let q = std.gpu.fma_f32(tap.0, a, tap.1 * b)
+        let h = std.gpu.fma_f32(tap.2, d, q)
+        let cv = std.gpu.fma_f32(tap.3, n, h)
+        out[m * 2304 + c] = (cv + n) * 0.44721359549995793
+        if record != 0 { state[(6 + m) * 2304 + c] = n }
+        a = b
+        b = d
+        d = n
+        m += 1
+    }
+    state[c] = a
+    state[2304 + c] = b
+    state[4608 + c] = d
+}

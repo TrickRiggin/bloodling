@@ -1,0 +1,36 @@
+namespace lab
+
+@kernel("blood_prompt_input", max_threads: 256)
+pub fn prompt_input(prompt: std.gpu.Ptr<i64>, tokens: std.gpu.Ptr<i64>, cursor: std.gpu.Ptr<i64>,
+                    pos: i64, n: i64, rows: i32) {
+    let i = std.gpu.tid_x().to_u64()
+    if i == 0 {
+        cursor[0] = pos
+        cursor[1] = n
+    }
+    while i < rows.to_u64() {
+        tokens[i] = if pos+i.to_i64() < n { prompt[pos.to_u64()+i] } else { 0i64 }
+        i += 256
+    }
+}
+
+pub fn ng_prefill_input(g: Native, src: u64, dst: u64, cursor: u64, pos: i64, n: i64, m: i32)
+                        -> i32 fails { std.gpu.Error } {
+    prompt_input.launch(at<i64>(src),at<i64>(dst),at<i64>(cursor),pos,n,m,cfg(g,1,1,256,0))?
+    0
+}
+
+pub fn ng_graph_launch(g: Native, exec: u64) -> i32 fails { std.gpu.Error } {
+    g.device.graph_launch(exec,g.stream)?
+    0
+}
+
+pub fn capture_shape(g: Native, w: ModelWeights, st: KvState, pf: WorkBufs, b: WorkBufs,
+                     plan: Vec<Visit>, m: i32) -> u64 fails { std.gpu.Error, LoadError } {
+    let gpu = Native { device: g.device, stream: g.stream, scratch: g.scratch, record: 0,
+                       cursor: pf.d_pos, width: 0 }
+    g.device.graph_begin(g.stream)?
+    let rc = launch_forward_48_prefill(gpu,w,st,pf,b,plan,m,false)?
+    if rc != 0 { fail LoadError { msg: "prompt capture failed at $m rows ($rc)" } }
+    g.device.graph_end(g.stream)?
+}

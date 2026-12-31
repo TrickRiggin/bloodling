@@ -1,0 +1,124 @@
+namespace lab
+
+@device
+pub fn which(seg: std.gpu.Ptr<u32>, n: u32, col: u32) -> u32 {
+    let i = 0u64
+    while i < n.to_u64() * 3 {
+        if col >= seg[i] && col < seg[i + 1] { return seg[i + 2] }
+        i += 3
+    }
+    0
+}
+
+// Segment boundaries are multiples of eight. A 16-column tile can
+// straddle two input slabs, e.g. the boundary between sink and key.
+@kernel("blood_proj", max_threads: 192)
+pub fn projection(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, cols: u32,
+                  seg: std.gpu.Ptr<u32>, n: u32, out: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let start = std.gpu.bid_x() * 16
+    let lo = which(seg, n, start)
+    let hi = if start + 8 < cols { which(seg, n, start + 8) } else { lo }
+    let slab = rows.to_u64() * 4608
+    let a = fragment(x + lo.to_u64() * slab, rows, w, 2304, cols, 6, true)
+    let buf = std.gpu.smem_base()
+    if lo == hi { put_tile(buf, a) } else {
+        let b = fragment(x + hi.to_u64() * slab, rows, w, 2304, cols, 6, true)
+        put_tile(buf, (a.0, a.1, b.2, b.3))
+    }
+    std.gpu.sync()
+    let m = t & 7
+    let col = start + (t >> 3)
+    if t < 128 && m < rows && col < cols {
+        let sum: f32 = 0.0
+        for i in 0u32..6u32 { sum += std.gpu.ld_s_f32(buf + i * 512 + t * 4) }
+        let y = std.gpu.round_bf16(sum * scales[col.to_u64()])
+        out[(m * cols + col).to_u64()] = y
+    }
+}
+
+@kernel("blood_proj_conv", max_threads: 256)
+pub fn proj_conv(x: u64, rows: u32, w: u64, scales: std.gpu.Ptr<f32>, filter: u64,
+                 state: std.gpu.Ptr<f32>, record: u32, out: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let buf = std.gpu.smem_base()
+    put_tile(buf, fragment(x, rows, w, 3072, 2304, 8, true))
+    std.gpu.sync()
+    if t >= 16 { return }
+    let c = (std.gpu.bid_x() * 16 + t).to_u64()
+    let a = state[c]
+    let b = state[2304 + c]
+    let d = state[4608 + c]
+    if record != 0 {
+        state[6912 + c] = a
+        state[9216 + c] = b
+        state[11520 + c] = d
+    }
+    let scale = scales[c]
+    let tap = std.gpu.ld_v4_f32(filter + c * 16)
+    let m = 0u32
+    while m < rows {
+        let sum: f32 = 0.0
+        for i in 0u32..8u32 {
+            sum += std.gpu.ld_s_f32(buf + i * 512 + t * 32 + m * 4)
+        }
+        let v = std.gpu.round_bf16(sum * scale)
+        let q = std.gpu.fma_f32(tap.0, a, tap.1 * b)
+        let h = std.gpu.fma_f32(tap.2, d, q)
+        let cv = std.gpu.fma_f32(tap.3, v, h)
+        out[m.to_u64() * 2304 + c] = (cv + v) * 0.44721359549995793
+        if record != 0 { state[(6 + m.to_u64()) * 2304 + c] = v }
+        a = b
+        b = d
+        d = v
+        m += 1
+    }
+    state[c] = a
+    state[2304 + c] = b
+    state[4608 + c] = d
+}
+
+@kernel("blood_df_linear", max_threads: 256)
+pub fn draft_linear(x: u64, rows: u32, width: u32, w: u64, scales: std.gpu.Ptr<f32>,
+                    cols: u32, dst16: u64, dst32: u64) {
+    let t = std.gpu.tid_x()
+    let first = std.gpu.bid_y() * 8
+    let ptr = x + first.to_u64() * width.to_u64() * 2
+    let buf = std.gpu.smem_base()
+    put_tile(buf, fragment(ptr, rows - first, w, width, cols, 8, false))
+    std.gpu.sync()
+    let m = first + (t & 7)
+    let col = std.gpu.bid_x() * 16 + (t >> 3)
+    if t < 128 && m < rows && col < cols {
+        let sum: f32 = 0.0
+        for i in 0u32..8u32 { sum += std.gpu.ld_s_f32(buf + i * 512 + t * 4) }
+        let v = sum * scales[col.to_u64()]
+        let offset = (m * cols + col).to_u64()
+        if dst16 != 0 { std.gpu.st_g_u16(dst16 + offset * 2, (std.gpu.round_bf16(v).to_bits() >> 16).to_u16()) }
+        if dst32 != 0 { std.gpu.st_g_f32(dst32 + offset * 4, v) }
+    }
+}
+
+@kernel("blood_df_swiglu", max_threads: 192)
+pub fn draft_gate(x: u64, rows: u32, width: u32, wg: u64, sg: std.gpu.Ptr<f32>,
+                  wu: u64, su: std.gpu.Ptr<f32>, cols: u32, out: std.gpu.Ptr<u16>) {
+    let t = std.gpu.tid_x()
+    let buf = std.gpu.smem_base()
+    put_tile(buf, fragment(x, rows, wg, width, cols, 6, false))
+    put_tile(buf + 3072, fragment(x, rows, wu, width, cols, 6, false))
+    std.gpu.sync()
+    let m = t & 7
+    let col = std.gpu.bid_x() * 16 + (t >> 3)
+    if t < 128 && m < rows && col < cols {
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        for i in 0u32..6u32 {
+            a += std.gpu.ld_s_f32(buf + i * 512 + t * 4)
+            b += std.gpu.ld_s_f32(buf + 3072 + i * 512 + t * 4)
+        }
+        let gate = std.gpu.round_bf16(a * sg[col.to_u64()])
+        let v = std.gpu.round_bf16(b * su[col.to_u64()])
+        let act = gate * (1.0f32 / (1.0 + route_exp(-gate))) * v
+        out[(m * cols + col).to_u64()] = (std.gpu.round_bf16(act).to_bits() >> 16).to_u16()
+    }
+}

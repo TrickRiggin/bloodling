@@ -1,0 +1,154 @@
+namespace lab
+
+// Shared DFlash2 loop. The fixed graph verifies eight rows. The adaptive
+// graph uses model confidence to choose the live row count.
+priv fn size(value: str) -> u64 fails { ParseError } {
+    let n = std.num.parse_i64(value) catch { _ => fail ParseError { msg: "invalid integer $value" } }
+    if n < 1 { fail ParseError { msg: "expected positive count" } }
+    n.to_u64()
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, LoadError, ParseError, std.gpu.Error, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 7 {
+            fail ParseError { msg: "usage: runner MODEL OUTPUT_TOKENS ROUNDS TRACE_OR_DASH DRAFT_DIR target|fixed|adaptive|cache PROMPT..." }
+        }
+        let count = size(args[1])?
+        let rounds = size(args[2])?
+        let audit = args[3] != "-"
+        let tok = load_tokenizer(args[0])?
+        let prompts: Vec<Vec<i64>> = []
+        let max_n = 0u64
+        for i in 6u64..args.len() {
+            let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: args[i].clone(), name: "", reasoning_content: "" }]
+            let ids = render_chat_prompt(tok, msgs, "none")
+            if ids.len() == 0 { fail ParseError { msg: "empty prompt" } }
+            if ids.len() > max_n { max_n = ids.len() }
+            prompts.push(ids)
+        }
+        if max_n > 2147483639 || count > 2147483639 - max_n { fail ParseError { msg: "context too large" } }
+        let g = open_backend()?
+        let start = std.perf.now_ns()
+        let w = provide { std.os.Libc } { load_inkling_weights(args[0], true)? }
+        let loaded = std.perf.now_ns() - start
+        let plan = build_visit_plan()
+        let ctx = (max_n+count+8).to_i32()
+        let st = create_kv_state(if ctx < PREFILL_CHUNK { PREFILL_CHUNK } else { ctx })?
+        let b = create_work_bufs(1, plan)?
+        let graph = record_step(g, w, st, b, plan)?
+        let pf = create_prefill_bufs(PREFILL_CHUNK,plan)?
+        let target_only = args[5] == "target"
+        let cache = args[5] == "cache"
+        let adaptive = args[5] == "adaptive" || cache
+        if !target_only && !adaptive && args[5] != "fixed" { fail ParseError { msg: "expected target, fixed, adaptive or cache" } }
+        let df = provide { std.os.Libc } { load_dflash_weights(args[4], true)? }
+        let dfs = create_dflash_state()?
+        if cache { enable_prefix_cache(mut st,dfs)? }
+        record_prompt(g,w,st,mut pf,b,plan)?
+        let b8 = create_work_bufs(8, plan)?
+        dfs.d_anchor = b8.d_tokens
+        dfs.d_frontier = b8.d_pos
+        dfs.d_drafts = b8.d_tokens + 8
+        let graphs: Vec<u64> = []
+        if !target_only { graphs = record_spec(g, w, st, b8, plan, df, dfs, adaptive)? }
+        std.sys.Stdio.write_out("load_ns=$loaded bytes=${w.total_vram_bytes} visits=${plan.len()} mode=${args[5]}\n")?
+        for r in 0u64..rounds {
+            let previous: Vec<i64> = []
+            let oldest = 0i64
+            let pinned = 0i64
+            for i in 0u64..prompts.len() {
+                let prompt = prompts[i]
+                let n = prompt.len()
+                if !cache || i == 0 {
+                    reset_kv_state(st)?
+                    reset_dflash_state(dfs)?
+                }
+                let output: Vec<i64> = []
+                let logs: Vec<Vec<i64>> = []
+                let start = std.perf.now_ns()
+                let pos = n
+                let cached = if cache { cached_prefix(previous,prompt,oldest,pinned) } else { 0i64 }
+                let from_pin = cached > 0 && cached < oldest
+                let retained = if pinned <= cached { pinned } else { 0i64 }
+                // The CLI's long document trial uses a fixed shared 1,024-token boundary.
+                let save_at = if cache && n > 1536 && cached <= 1024 && retained != 1024 { 1024i64 } else { 0i64 }
+                let input = prefill_from_prefix(g,w,st,b,pf,plan,df,dfs,prompt,cached,from_pin,save_at,0.0,1.0,0,0,0)?
+                let first = std.perf.now_ns()
+                if cache {
+                    oldest = oldest_checkpoint(if from_pin { cached } else { oldest },cached,n.to_i64())
+                    pinned = if save_at > 0 { save_at } else { retained }
+                    previous = prompt.clone()
+                }
+                let steps = 0u64
+                let accepted = 0u64
+                let checked = 0u64
+                output.push(input)
+                let done = input == TOK_END_SAMPLING || input == TOK_ENDOFTEXT
+                while !done && output.len() < count {
+                    // Isolate the effect of drafting after identical chunked
+                    // prefill. No proposed tokens or extra verification rows.
+                    if target_only {
+                        input = replay(g, b, graph, input, pos.to_i64())?
+                        if input < 0 || input >= UNPADDED_VOCAB.to_i64() {
+                            fail LoadError { msg: "invalid token $input" }
+                        }
+                        pos += 1
+                        output.push(input)
+                        done = input == TOK_END_SAMPLING || input == TOK_ENDOFTEXT
+                        continue
+                    }
+                    let guesses = verify_round(g, graphs, b8, input, pos.to_i64(), adaptive)?
+                    let width = guesses.len() - 7
+                    let a = 0u64
+                    while a + 1 < width && guesses[a] == guesses[7+a] { a += 1 }
+                    steps += 1
+                    accepted += a
+                    checked += width
+                    if audit { logs.push(guesses.clone()) }
+                    for j in 0u64..(a+1) {
+                        input = if j == a { guesses[7+a] } else { guesses[j] }
+                        if input < 0 || input >= UNPADDED_VOCAB.to_i64() {
+                            fail LoadError { msg: "invalid token $input" }
+                        }
+                        output.push(input)
+                        if input == TOK_END_SAMPLING || input == TOK_ENDOFTEXT || output.len() == count {
+                            done = true
+                            break
+                        }
+                    }
+                    if !done {
+                        save_context(g, st, df, dfs, b8, pos.to_i64(), (a+1).to_i32(), a+1 < width)?
+                        pos += a+1
+                    }
+                }
+                let elapsed = std.perf.now_ns() - first
+                std.sys.Stdio.write_out("cache $r $i $cached $from_pin\n")?
+                std.sys.Stdio.write_out("rounds $r $i $steps $accepted $checked\n")?
+                if audit {
+                    for picks in logs {
+                        let row = ""
+                        for token in picks { row.push("$token,") }
+                        std.sys.Stdio.write_out("verify $r $i $row\n")?
+                    }
+                }
+                let id = ""
+                for t in output { id.push("$t,") }
+                std.sys.Stdio.write_out("step $r $i $n ${output.len()} ${first-start} $elapsed $id\n")?
+            }
+        }
+        for handle in graphs {
+            if handle != 0 { release_graph(g, handle)? }
+        }
+        free_work_bufs(pf)?
+        free_work_bufs(b8)?
+        free_dflash_state(dfs)?
+        free_dflash_weights(df)?
+        release_graph(g, graph)?
+        free_work_bufs(b)?
+        free_kv_state(st)?
+        free_weights(w)?
+        close_backend(g)?
+        0
+    }
+}

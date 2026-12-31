@@ -1,0 +1,272 @@
+namespace lab
+
+// DFlash2 uses the same BF16 data boundaries as the target. The
+// context projection divides by its run-time width before adding EPS.
+@kernel("blood_df_norm", max_threads: 256)
+pub fn draft_norm(x: std.gpu.Ptr<u16>, norm: std.gpu.Ptr<u16>, width: u32, dst: std.gpu.Ptr<u16>) {
+    let m = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x().to_u64()
+    let n = width.to_u64()
+    let a: f32 = 0.0
+    let i = t
+    while i < n {
+        let v = expand16(x[m * n + i])
+        a = std.gpu.fma_f32(v, v, a)
+        i += 256
+    }
+    let sq = block_total(a, std.gpu.smem_base(), 8)
+    let inv = std.gpu.rsqrt_f32(sq / width.to_f32() + 1.0e-6)
+    i = t
+    while i < n {
+        dst[m * n + i] = to_bits16(expand16(x[m * n + i]) * inv * expand16(norm[i]))
+        i += 256
+    }
+}
+
+// 10,000^(-j/64) for the 64 NeoX rotary pairs. Work in base two,
+// splitting log2(10000) into a high term and a low correction. Only
+// non-positive exponents in [-14,0] are needed for this model.
+@device
+priv fn frequency(j: u32) -> f32 {
+    let power = j.to_f32() * (-0.015625f32)
+    let high = std.f32.from_bits(0x41549a78u32)
+    let x = power * high
+    let n = (x + 12582912.0) - 12582912.0
+    let tail = std.gpu.fma_f32(power, high, -x)
+    let r = (x - n) + std.gpu.fma_f32(power, std.f32.from_bits(0x34979800u32), tail)
+    let poly = std.gpu.fma_f32(r, std.f32.from_bits(0x391fcb8eu32), std.f32.from_bits(0x3aaf85edu32))
+    poly = std.gpu.fma_f32(poly, r, std.f32.from_bits(0x3c1d9856u32))
+    poly = std.gpu.fma_f32(poly, r, std.f32.from_bits(0x3d6357bbu32))
+    poly = std.gpu.fma_f32(poly, r, std.f32.from_bits(0x3e75fdecu32))
+    poly = std.gpu.fma_f32(poly, r, std.f32.from_bits(0x3f317218u32))
+    poly = std.gpu.fma_f32(poly, r, std.f32.from_bits(0x3f800000u32))
+    poly * std.f32.from_bits((n + 127.0).to_u32() << 23)
+}
+
+@device
+priv fn rotated(raw: std.gpu.Ptr<u16>, norm: std.gpu.Ptr<u16>, src: u64, pos: u64,
+                dst: std.gpu.Ptr<u16>, offset: u64) {
+    let t = std.gpu.tid_x()
+    let j = t.to_u64()
+    let a = expand16(raw[src + j])
+    let b = expand16(raw[src + j + 64])
+    let sq = warp_total(std.gpu.fma_f32(a, a, b*b))
+    let sm = std.gpu.smem_base()
+    if (t & 31) == 0 { std.gpu.st_s_f32(sm + (t >> 5) * 4, sq) }
+    std.gpu.sync()
+    let total = std.gpu.ld_s_f32(sm) + std.gpu.ld_s_f32(sm+4)
+    let inv = std.gpu.rsqrt_f32(std.gpu.fma_f32(total, 0.0078125, 1.0e-6))
+    let x = std.gpu.round_bf16(a * inv * expand16(norm[j]))
+    let y = std.gpu.round_bf16(b * inv * expand16(norm[j+64]))
+    let angle = pos.to_f32() * frequency(t)
+    let s = std.gpu.sin_approx_f32(angle)
+    let c = std.gpu.cos_approx_f32(angle)
+    dst[offset + j] = to_bits16(std.gpu.fma_f32(x, c, -(y*s)))
+    dst[offset + j + 64] = to_bits16(std.gpu.fma_f32(x, s, y*c))
+}
+
+@kernel("blood_df_context", max_threads: 64)
+pub fn draft_context(raw: std.gpu.Ptr<u16>, norm: std.gpu.Ptr<u16>, pos: u64,
+                     keys: std.gpu.Ptr<u16>, values: std.gpu.Ptr<u16>) {
+    let m = std.gpu.bid_y().to_u64()
+    let h = std.gpu.bid_x().to_u64()
+    let j = std.gpu.tid_x().to_u64()
+    let src = m * 2048 + h * 128
+    let dst = ((pos + m) & 2047) * 1024 + h * 128
+    rotated(raw, norm, src, pos+m, keys, dst)
+    values[dst+j] = raw[src+1024+j]
+    values[dst+j+64] = raw[src+1088+j]
+}
+
+@kernel("blood_df_rope", max_threads: 64)
+pub fn draft_rope(raw: std.gpu.Ptr<u16>, qn: std.gpu.Ptr<u16>, kn: std.gpu.Ptr<u16>,
+                  pos: std.gpu.Ptr<u64>, q: std.gpu.Ptr<u16>, k: std.gpu.Ptr<u16>, v: std.gpu.Ptr<u16>) {
+    let m = std.gpu.bid_y().to_u64()
+    let h = std.gpu.bid_x().to_u64()
+    let j = std.gpu.tid_x().to_u64()
+    let src = m * 6144 + h * 128
+    if h < 32 {
+        rotated(raw, qn, src, pos[0]+m, q, m * 4096 + h * 128)
+    } else {
+        let dst = m * 1024 + (h - 32) * 128
+        rotated(raw, kn, src, pos[0]+m, k, dst)
+        v[dst+j] = raw[src+1024+j]
+        v[dst+j+64] = raw[src+1088+j]
+    }
+}
+
+@kernel("blood_df_embed", max_threads: 256)
+pub fn draft_embed(table: std.gpu.Ptr<u16>, en: std.gpu.Ptr<f32>, apply: u32,
+                   anchor: std.gpu.Ptr<u64>, mask: u64, ln: std.gpu.Ptr<u16>,
+                   x: std.gpu.Ptr<u16>, dst: std.gpu.Ptr<u16>) {
+    let m = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x().to_u64()
+    let token = if m == 0 { anchor[0] } else { mask }
+    let sm = std.gpu.smem_base()
+    let sq: f32 = 0.0
+    for i in 0u64..9u64 {
+        let a = expand16(table[token * 2304 + t + i * 256])
+        sq = std.gpu.fma_f32(a, a, sq)
+    }
+    if apply != 0 {
+        let inv = inverse_rms(block_total(sq, sm, 8))
+        sq = 0.0
+        for i in 0u64..9u64 {
+            let j = t + i * 256
+            let a = std.gpu.round_bf16(expand16(table[token * 2304 + j]) * inv * en[j])
+            x[m * 2304 + j] = to_bits16(a)
+            sq = std.gpu.fma_f32(a, a, sq)
+        }
+    } else {
+        for i in 0u64..9u64 {
+            let j = t + i * 256
+            x[m * 2304 + j] = table[token * 2304 + j]
+        }
+    }
+    let inv = inverse_rms(block_total(sq, sm + 32, 8))
+    for i in 0u64..9u64 {
+        let j = t + i * 256
+        dst[m * 2304 + j] = to_bits16(expand16(x[m * 2304 + j]) * inv * expand16(ln[j]))
+    }
+}
+
+@device
+priv fn pair_filter(x: std.gpu.Ptr<u16>, proj: std.gpu.Ptr<u16>, base: std.gpu.Ptr<u16>,
+                    m: u64, c: u64, tap: u64) -> f32 {
+    let a = tap * 2304 + c
+    let b = m * 576 + tap * 144 + (c >> 4)
+    let w0 = expand16(base[a]) + expand16(proj[b])
+    let v = w0 * expand16(x[m * 2304 + c])
+    if m != 0 {
+        let w1 = expand16(base[a+2304]) + expand16(proj[b+144])
+        v = std.gpu.fma_f32(w1, expand16(x[(m-1)*2304+c]), v)
+    }
+    std.gpu.round_bf16(v)
+}
+
+@kernel("blood_df_prepare", max_threads: 256)
+pub fn draft_prepare(x: std.gpu.Ptr<u16>, proj: std.gpu.Ptr<u16>, base: std.gpu.Ptr<u16>, dst: std.gpu.Ptr<u16>) {
+    let c = std.gpu.global_id_x().to_u64()
+    let m = std.gpu.bid_y().to_u64()
+    dst[m*2304+c] = to_bits16(pair_filter(x, proj, base, m, c, 0))
+}
+
+@kernel("blood_df_finish", max_threads: 256)
+pub fn draft_finish(x: std.gpu.Ptr<u16>, proj: std.gpu.Ptr<u16>, base: std.gpu.Ptr<u16>,
+                    res: std.gpu.Ptr<u16>, norm: std.gpu.Ptr<u16>, start: u32, dst: std.gpu.Ptr<u16>) {
+    let m = std.gpu.bid_x().to_u64()
+    let t = std.gpu.tid_x().to_u64()
+    let row = m * 2304 + t
+    // Load the whole strip before writing any residuals. Reuse the
+    // rounded values rather than reading the residual from memory again.
+    let x0 = pair_filter(x, proj, base, m, t + 0, 2)
+    let x1 = pair_filter(x, proj, base, m, t + 256, 2)
+    let x2 = pair_filter(x, proj, base, m, t + 512, 2)
+    let x3 = pair_filter(x, proj, base, m, t + 768, 2)
+    let x4 = pair_filter(x, proj, base, m, t + 1024, 2)
+    let x5 = pair_filter(x, proj, base, m, t + 1280, 2)
+    let x6 = pair_filter(x, proj, base, m, t + 1536, 2)
+    let x7 = pair_filter(x, proj, base, m, t + 1792, 2)
+    let x8 = pair_filter(x, proj, base, m, t + 2048, 2)
+    let v0 = std.gpu.round_bf16(x0 + expand16(res[row + 0]))
+    let v1 = std.gpu.round_bf16(x1 + expand16(res[row + 256]))
+    let v2 = std.gpu.round_bf16(x2 + expand16(res[row + 512]))
+    let v3 = std.gpu.round_bf16(x3 + expand16(res[row + 768]))
+    let v4 = std.gpu.round_bf16(x4 + expand16(res[row + 1024]))
+    let v5 = std.gpu.round_bf16(x5 + expand16(res[row + 1280]))
+    let v6 = std.gpu.round_bf16(x6 + expand16(res[row + 1536]))
+    let v7 = std.gpu.round_bf16(x7 + expand16(res[row + 1792]))
+    let v8 = std.gpu.round_bf16(x8 + expand16(res[row + 2048]))
+    let w0 = expand16(norm[t + 0])
+    let w1 = expand16(norm[t + 256])
+    let w2 = expand16(norm[t + 512])
+    let w3 = expand16(norm[t + 768])
+    let w4 = expand16(norm[t + 1024])
+    let w5 = expand16(norm[t + 1280])
+    let w6 = expand16(norm[t + 1536])
+    let w7 = expand16(norm[t + 1792])
+    let w8 = expand16(norm[t + 2048])
+    let sq: f32 = 0.0
+    sq = std.gpu.fma_f32(v0, v0, sq)
+    sq = std.gpu.fma_f32(v1, v1, sq)
+    sq = std.gpu.fma_f32(v2, v2, sq)
+    sq = std.gpu.fma_f32(v3, v3, sq)
+    sq = std.gpu.fma_f32(v4, v4, sq)
+    sq = std.gpu.fma_f32(v5, v5, sq)
+    sq = std.gpu.fma_f32(v6, v6, sq)
+    sq = std.gpu.fma_f32(v7, v7, sq)
+    sq = std.gpu.fma_f32(v8, v8, sq)
+    res[row + 0] = to_bits16(v0)
+    res[row + 256] = to_bits16(v1)
+    res[row + 512] = to_bits16(v2)
+    res[row + 768] = to_bits16(v3)
+    res[row + 1024] = to_bits16(v4)
+    res[row + 1280] = to_bits16(v5)
+    res[row + 1536] = to_bits16(v6)
+    res[row + 1792] = to_bits16(v7)
+    res[row + 2048] = to_bits16(v8)
+    if m >= start.to_u64() {
+        let inv = inverse_rms(block_total(sq, std.gpu.smem_base(), 8))
+        let off = row - start.to_u64()*2304
+        dst[off + 0] = to_bits16(v0 * inv * w0)
+        dst[off + 256] = to_bits16(v1 * inv * w1)
+        dst[off + 512] = to_bits16(v2 * inv * w2)
+        dst[off + 768] = to_bits16(v3 * inv * w3)
+        dst[off + 1024] = to_bits16(v4 * inv * w4)
+        dst[off + 1280] = to_bits16(v5 * inv * w5)
+        dst[off + 1536] = to_bits16(v6 * inv * w6)
+        dst[off + 1792] = to_bits16(v7 * inv * w7)
+        dst[off + 2048] = to_bits16(v8 * inv * w8)
+    }
+}
+
+@kernel("blood_restore", max_threads: 256)
+pub fn restore(ck: std.gpu.Ptr<u64>, cv: std.gpu.Ptr<u64>, ca: std.gpu.Ptr<u64>, cm: std.gpu.Ptr<u64>, keep: u32) {
+    let visit = std.gpu.bid_x().to_u64()
+    let k = std.gpu.bid_y() / 3
+    let row = std.gpu.bid_y() % 3
+    let width = if k < 2 { 256u32 } else { 576u32 }
+    let p = if k == 0 { ck[visit] } else if k == 1 { cv[visit] } else if k == 2 { ca[visit] } else { cm[visit] }
+    let i = std.gpu.tid_x()
+    while i < width {
+        let q = p + (row*width + i).to_u64()*16
+        let v = std.gpu.ld_v4_u32(q + ((3+keep)*width).to_u64()*16)
+        std.gpu.st_v4_u32(q, v.0, v.1, v.2, v.3)
+        i += 256
+    }
+}
+
+// The path selector alone keeps its 256 x 2,304 projection in BF16.
+// Each warp visits every eighth chunk, as in the reference graph.
+@kernel("blood_df_hidden", max_threads: 256)
+pub fn draft_hidden(x: u64, rows: u32, weight: u64, scores: std.gpu.Ptr<f32>) {
+    let t = std.gpu.tid_x()
+    let lane = (t >> 2) & 7
+    let tile = std.gpu.bid_x() * 16
+    let a = weight + (tile + lane).to_u64() * 4608
+    let b = a + 8*4608
+    let src = x + (if lane < rows { lane } else { 0u32 }).to_u64() * 4608
+    let d: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let chunk = t >> 5
+    while chunk < 18 {
+        let addr = (chunk * 4 + (t & 3)).to_u64() * 64
+        for j in 0u64..4u64 {
+            let off = addr + j * 16
+            let pa = std.gpu.ld_v4_u32(a + off)
+            let pb = std.gpu.ld_v4_u32(b + off)
+            let v = std.gpu.ld_v4_u32(src + off)
+            d = std.gpu.mma_m16n8k16_bf16(pa.0, pb.0, pa.1, pb.1, v.0, v.1, d.0, d.1, d.2, d.3)
+            d = std.gpu.mma_m16n8k16_bf16(pa.2, pb.2, pa.3, pb.3, v.2, v.3, d.0, d.1, d.2, d.3)
+        }
+        chunk += 8
+    }
+    let sm = std.gpu.smem_base()
+    put_tile(sm, d)
+    std.gpu.sync()
+    let row = t & 7
+    if t < 128 && row < rows {
+        let s = 0.0f32
+        for j in 0u32..8u32 { s += std.gpu.ld_s_f32(sm + j*512 + t*4) }
+        scores[(row*256 + tile + (t >> 3)).to_u64()] = s
+    }
+}

@@ -1,0 +1,71 @@
+namespace lab
+
+pub fn ng_spec_sample_block(g: Native, scores: u64, rows: i32, n: i32, proposals: u64, temp: f32,
+                            top: f32, seed: u64, accepted: u64, bonus: u64) -> i32 fails { std.gpu.Error } {
+    sample_batch(g,scores,rows,n,proposals,temp,top,seed,accepted,bonus,0)?
+}
+
+priv fn sample_batch(g: Native, scores: u64, rows: i32, n: i32, proposals: u64, temp: f32,
+                     top: f32, seed: u64, accepted: u64, bonus: u64, verified: u64)
+                     -> i32 fails { std.gpu.Error } {
+    if rows <= 0 || rows > 8 || n <= 0 || accepted == 0 || bonus == 0 { return -1 }
+    // Four arrays of eight words precede 256 partial maxima per row.
+    // Each stage uses the same stream, so scratch can be reused immediately.
+    let tmp = at<i32>(g.scratch)
+    let pairs = g.scratch+128
+    let row_count = rows.to_u32()
+    let stripes = cfg(g,row_count*256,1,256,64)
+    sample_max.launch(at<f32>(scores),n.to_u32(),verified,pairs,stripes)?
+    sample_rows.launch(at<f32>(scores),row_count,n.to_u32(),proposals,temp,top,seed,verified,tmp,pairs,
+                       cfg(g,row_count,1,256,34816))?
+    sample_draw.launch(at<f32>(scores),row_count,n.to_u32(),proposals,temp,seed,tmp,pairs,stripes)?
+    sample_merge.launch(tmp,pairs,cfg(g,row_count,1,256,2048))?
+    sample_finish.launch(tmp,rows.to_u32(),at<i32>(accepted),at<i64>(bonus),cfg(g,1,1,1,0))?
+    0
+}
+
+pub struct RoundResult {
+    pub drafts: Vec<i64>
+    pub accepted: i32
+    pub bonus: i64
+}
+
+// A partial verification can accept all available proposals. Sampling
+// then needs the unseen rows. Restore the three convolution taps before
+// the full replay, keeping the very same draft IDs and random seed.
+pub fn run_native_round(g: Native, graphs: Vec<u64>, st: KvState, b: WorkBufs, anchor: i64,
+                        pos: i64, temp: f32, top: f32, salt: u64)
+                        -> RoundResult fails { std.gpu.Error, LoadError } {
+    if temp <= 0.000001 {
+        let ids = verify_round(g,graphs,b,anchor,pos,true)?
+        let accepted = 0u64
+        while accepted+8 < ids.len() && ids[accepted] == ids[7+accepted] { accepted += 1 }
+        let bonus = ids[7+accepted]
+        return RoundResult { drafts: ids, accepted: accepted.to_i32(), bonus }
+    }
+    seed.launch(at<i64>(b.d_tokens),at<i64>(b.d_pos),anchor,pos,cfg(g,1,1,1,0))?
+    g.device.graph_launch(graphs[0],g.stream)?
+    let width: Vec<i64> = [0]
+    g.device.copy_d2h<i64>(mut width,view<i64>(b.d_next_tokens+64,1),g.stream)?
+    if width[0] < 1 || width[0] > 8 { fail LoadError { msg: "invalid sample width" } }
+    let proposals = b.d_tokens+8
+    let ids: Vec<i64> = Vec.filled(9,0)
+    let live = b.d_next_tokens+64
+    loop {
+        g.device.graph_launch(graphs[width[0].to_u64()],g.stream)?
+        if sample_batch(g,b.d_logits,8,UNPADDED_VOCAB,proposals,temp,top,salt,
+                        b.d_next_tokens,b.d_next_tokens+8,live)? != 0 {
+            fail LoadError { msg: "sampling failed" }
+        }
+        g.device.copy_d2h<i64>(mut ids,view<i64>(proposals,9),g.stream)?
+        if ids[8] != -2 { break }
+        if live == 0 { fail LoadError { msg: "no full-width sample" } }
+        restore.launch(at<u64>(st.conv_k_tbl),at<u64>(st.conv_v_tbl),at<u64>(st.conv_attn_tbl),
+                       at<u64>(st.conv_mlp_tbl),0,cfg(g,48,12,256,0))?
+        width[0] = 8
+        live = 0
+    }
+    let accepted = (ids[7] & 0xffffffff).to_i32()
+    let bonus = ids[8]
+    RoundResult { drafts: ids, accepted, bonus }
+}
