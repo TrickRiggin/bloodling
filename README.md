@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Bloodling — Zero-Python Blood + Blackwell CUDA Inference Engine" width="100%">
+  <a href="experiments/nvptx/results.md">
+    <img src="assets/banner.png" alt="Bloodling on one RTX 5090. The experimental build with 86 GPU kernels in Blood took 39.48 s for 50 requests versus 41.56 s with CUDA C++. That's 5.0% less time, with all 12,255 output tokens matching." width="100%">
+  </a>
 </p>
 
 # Bloodling
 
-Bloodling runs **Inkling 2 Mini and DFlash2 on a single RTX 5090**. [Blood](https://blood-lang.org/) handles the tokenizer, checkpoint loading, scheduling and OpenAI-compatible HTTP/SSE endpoint. Handwritten CUDA kernels handle the GPU work. The running server has no Python or PyTorch dependency.
+Bloodling runs **Inkling 2 Mini and DFlash2 on a single RTX 5090**. [Blood](https://blood-lang.org/) handles the tokenizer, checkpoint loading, scheduling and OpenAI-compatible HTTP/SSE endpoint. The default build uses handwritten CUDA C++ kernels. The experimental build also runs the GPU kernels in Blood. Neither server needs Python or PyTorch at runtime.
 
 The target is a 26.4B looped mixture of experts. Bloodling keeps the native NVFP4 and MXFP8 expert weights and uses FP8 dense weights by default. The server supports greedy generation, seeded top-p sampling, reasoning output, stop sequences and a 65,536-token default context.
 
@@ -33,7 +35,7 @@ The greedy and sampled prompts spent 2,040 of 2,048 tokens per pass on reasoning
 - **Cold first output** on the reasoning-off prompts took 24.94 ms at the median, down from 40.66 ms.
 - **Prompt reuse** cut a 13,977-token document's first output from 1.43 s cold to 1.15 ms on repeat. An edited question took 36.46 ms and reused 13,952 tokens.
 
-Measured December 31, 2026, on a 32 GB RTX 5090 under WSL2. The comparison used the same weights and alternating runs of the launch and current builds. See [all measurements and reproduction steps](notes/benchmarks.md). The artwork reflects the [launch measurements](notes/launch-benchmarks.md).
+Measured December 31, 2026, on a 32 GB RTX 5090 under WSL2. The comparison used the same weights and alternating runs of the launch and current builds. See [all measurements and reproduction steps](notes/benchmarks.md) and the [original launch measurements](notes/launch-benchmarks.md). The banner shows the separate [Blood GPU vs. CUDA C++ comparison](experiments/nvptx/results.md).
 
 ## Build and run
 
