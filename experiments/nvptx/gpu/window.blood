@@ -22,13 +22,9 @@ priv fn pack(v: f32) -> u16 {
 // and separate the high and low terms, as in the CUDA 13.4 reference.
 @device
 pub fn weight(x: f32) -> f32 {
-    let a = std.gpu.fma_f32(x, std.f32.from_bits(0x3bbb989du32), 0.5)
-    let z = if a > 0.0 { a } else { 0.0f32 }
-    let bias = 12582913.0f32
-    let scaled = std.gpu.fma_rm_f32(z, 252.0, bias)
-    let hi = std.gpu.fma_f32(x, std.f32.from_bits(0x3fb8aa3bu32), 12583039.0 - scaled)
-    let lo = std.gpu.fma_f32(x, std.f32.from_bits(0x32a57060u32), hi)
-    std.gpu.ex2_f32(lo) * std.f32.from_bits(scaled.to_bits() << 23)
+    // For x <= 0 the upper clamp in the router's saturating FMA is
+    // unreachable. Both use the same rounding and base-2 residual.
+    route_exp(x)
 }
 
 @device

@@ -127,7 +127,9 @@ priv fn scatter(up: bool, buf: u32, out: std.gpu.Ptr<u16>, m: u32, count: u32,
     }
 }
 
-// A 64 x 64 tile with 64 input channels per iteration.
+// Group by the actual number of visits to this expert. A long prompt
+// can still have a short last tile for every expert. The whole block
+// takes the same path before either implementation uses shared memory.
 @device
 priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
                factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>, up: bool, fp4: bool) {
@@ -137,6 +139,10 @@ priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
     let key = desc & 127
     let begin = (desc >> 7) & 16383
     let count = desc >> 21
+    if count <= 32 {
+        routed_32(x,slots,w,scales,factors,out,up,fp4)
+        return
+    }
     let t = std.gpu.tid_x()
     let lane = t & 31
     let ra = t >> 2
@@ -167,8 +173,11 @@ priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
     let packed = if fp4 { std.gpu.read64(w+(offset>>1)) } else { 0u64 }
     let zero = (0u32,0u32,0u32,0u32)
     let bytes = if fp4 { zero } else { std.gpu.read4(w+offset) }
-    let x0 = if ra < count { std.gpu.read4(xp) } else { zero }
-    let x1 = if ra < count { std.gpu.read4(xp+16) } else { zero }
+    // On NVFP4 a uniform activation load is faster. Inactive rows
+    // reuse input row zero via mk above and scatter never stores them.
+    let load_x = fp4 || ra < count
+    let x0 = if load_x { std.gpu.read4(xp) } else { zero }
+    let x1 = if load_x { std.gpu.read4(xp+16) } else { zero }
     let k = 0u64
     while k < width.to_u64() {
         let s = if fp4 { duplicate(std.gpu.e4m3x2_to_bf16x2(scale.to_u16())) } else { ue8(scale) }
@@ -190,7 +199,7 @@ priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
                 scale = std.gpu.read8(scales+(src>>5))
                 bytes = std.gpu.read4(w+src)
             }
-            if ra < count {
+            if load_x {
                 x0 = std.gpu.read4(xp+k*2+128)
                 x1 = std.gpu.read4(xp+k*2+144)
             }
@@ -201,11 +210,9 @@ priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
             let b = std.gpu.matrix_load4(ax+j*32)
             d0 = mma_a(a,b,d0)
             d1 = mma_b(a,b,d1)
-            if count > 32 {
-                let c = std.gpu.matrix_load4(ax+4608+j*32)
-                d2 = mma_a(a,c,d2)
-                d3 = mma_b(a,c,d3)
-            }
+            let c = std.gpu.matrix_load4(ax+4608+j*32)
+            d2 = mma_a(a,c,d2)
+            d3 = mma_b(a,c,d3)
         }
         std.gpu.sync()
         k += 64
@@ -215,14 +222,12 @@ priv fn routed_64(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
     let m = wt*16 + 2*(t&3)
     scatter(up,buf,out,m,count,col,d0,factor)
     scatter(up,buf,out,m+8,count,col,d1,factor)
-    if count > 32 {
-        scatter(up,buf,out,m+32,count,col,d2,factor)
-        scatter(up,buf,out,m+40,count,col,d3,factor)
-    }
+    scatter(up,buf,out,m+32,count,col,d2,factor)
+    scatter(up,buf,out,m+40,count,col,d3,factor)
 }
 
-// Short prompts have fewer visits per expert. Trade half the rows
-// for twice the reduction depth and fewer block barriers.
+// At most 32 visits. Trade half the rows for twice the reduction
+// depth and fewer block barriers, keeping the same MMA order.
 @device
 priv fn routed_32(x: u64, slots: std.gpu.Ptr<u32>, w: u64, scales: u64,
                factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>, up: bool, fp4: bool) {

@@ -108,7 +108,12 @@ pub fn ng_attn_decode(g: Native, p: u64, m: i32, width: i32, is_full: i32, qs: u
               at<u16>(k), at<u16>(v), at<u64>(tags), cap, at<u64>(pos), g.record, cfg(g, 8, 1, 128*rows, 32*rows))?
     prepare_query.launch(at<f32>(p), cols, full, at<f32>(qs), at<f32>(rs), at<f32>(rel), at<u64>(pos),
                          at<f32>(q), at<f32>(bias), cfg(g, 24, rows, 256, 80))?
-    if full != 0 {
+    // The extra keys in flight hide latency at widths 1–7. At width 8
+    // the smaller register footprint lets all 1,536 blocks fit on the 5090.
+    if full != 0 && rows < 8 {
+        ahead_attention.launch(at<f32>(q), at<f32>(bias), at<u64>(k), at<u64>(v), at<u64>(tags), cap, full, at<u64>(pos),
+                      at<f32>(parts), at<f32>(ms), cfg(g, 8*rows, 24, 128, 2080))?
+    } else if full != 0 {
         full_attention.launch(at<f32>(q), at<f32>(bias), at<u64>(k), at<u64>(v), at<u64>(tags), cap, full, at<u64>(pos),
                       at<f32>(parts), at<f32>(ms), cfg(g, 8*rows, 24, 128, 2080))?
     } else {
@@ -165,7 +170,8 @@ pub fn ng_moe(g: Native, x: u64, m: i32, idx: u64, wts: u64, wa: u64, sa: u64, f
         let buf = g.scratch + 65536
         let tmp = at<u16>(buf)
         let red = at<f32>(g.scratch+PROMPT_RED)
-        let launch = cfg(g,36,tiles,256,if m <= 256 { 26368u32 } else { 18688u32 })
+        // Even a large batch can route a partial tile to the 32-row kernel.
+        let launch = cfg(g,36,tiles,256,26368)
         prompt_groups.launch(ids,rows,slots,cfg(g,1,1,256,528))?
         if fmt == 0 && m <= 256 {
             prompt_up4_short.launch(x,slots,wa,sa,at<f32>(fa),at<u16>(act),launch)?
@@ -186,8 +192,8 @@ pub fn ng_moe(g: Native, x: u64, m: i32, idx: u64, wts: u64, wa: u64, sa: u64, f
         return 0
     }
     let tmp = at<u16>(g.scratch + 16384)
-    let a = cfg(g, rows*8*144, 1, 576, 18*512)
-    let b = cfg(g, rows*8*144, 1, 288, 9*512)
+    let a = cfg(g, rows*8, 144, 576, 18*512)
+    let b = cfg(g, rows*8, 144, 288, 9*512)
     if rows == 1 {
         if fmt == 0 {
             up4_single.launch(x, ids, slots, wa, sa, at<f32>(fa), at<u16>(act), a)?
@@ -206,7 +212,8 @@ pub fn ng_moe(g: Native, x: u64, m: i32, idx: u64, wts: u64, wa: u64, sa: u64, f
             down8.launch(act, ids, slots, wb, sb, at<f32>(fb), tmp, b)?
         } else { return -1 }
     }
-    sum_conv.launch(tmp, rows, at<f32>(wts), conv, at<f32>(state), g.record, at<f32>(out), cfg(g, 36, 1, 64, 0))?
+    sum_conv.launch(tmp, rows, at<f32>(wts), conv, at<f32>(state), g.record, at<f32>(out),
+                    cfg(g, 72, 1, 32*rows, 128*(rows+3)))?
     0
 }
 

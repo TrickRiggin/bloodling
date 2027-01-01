@@ -2,7 +2,8 @@ namespace lab
 
 // Group unique experts by their first active top-8 slot. The assignments
 // in a row are distinct. At most eight slots per expert can contribute.
-// The first 64 words hold counts, the following 512 hold slot indices.
+// The first 64 words pack an expert ID above an 8-bit visit count.
+// Both projections can read these together. The next 512 words hold slots.
 // A warp owns a routing slot. Two simultaneous prefix sums rank
 // matches in the first and last 32 entries. Only the earliest matching
 // slot writes the list. All the later slots get zero work.
@@ -32,7 +33,7 @@ pub fn groups(ids: std.gpu.Ptr<u32>, rows: u32, slots: std.gpu.Ptr<u32>) {
         if lane == 0 { slots[i.to_u64()] = 0 }
         return
     }
-    if lane == 0 { slots[i.to_u64()] = if b > 8 { 8u32 } else { b } }
+    if lane == 0 { slots[i.to_u64()] = (key << 8) | (if b > 8 { 8u32 } else { b }) }
     let base = 64 + i.to_u64() * 8
     if lo && a <= 8 { slots[base + a.to_u64() - 1] = j }
     if hi && b <= 8 { slots[base + b.to_u64() - 1] = j + 32 }
@@ -80,12 +81,14 @@ priv fn rounded_bits(x: f32) -> u16 { (std.gpu.round_bf16(x).to_bits() >> 16).to
 priv fn expert(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
                w: u64, scales: u64, factors: std.gpu.Ptr<f32>, out: std.gpu.Ptr<u16>,
                up: bool, nv4: bool, one: bool) {
-    let block = std.gpu.bid_x()
-    let tile = block % 144
-    let slot = (block / 144).to_u64()
-    let count = if one { 1u32 } else { slots[slot] }
+    // With eight slots per row, repeated experts leave idle blocks.
+    // Sweep slots first so duplicates are spread across the grid.
+    let tile = std.gpu.bid_y()
+    let slot = std.gpu.bid_x().to_u64()
+    let group = if one { 1u32 } else { slots[slot] }
+    let count = group & 255
     if count == 0 { return }
-    let e = ids[slot]
+    let e = if one { ids[slot] } else { group >> 8 }
     let tid = std.gpu.tid_x()
     let warp = tid >> 5
     let g = (tid >> 2) & 7
@@ -96,10 +99,13 @@ priv fn expert(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
     let input_slot = if one { slot.to_u32() } else if g < count { slots[64 + slot * 8 + g.to_u64()] } else { 0u32 }
     let row = if up { input_slot >> 3 } else { input_slot }
     let addr = x + (row * width + c).to_u64() * 64
-    let x0 = std.gpu.ld_v4_u32(addr)
-    let x1 = std.gpu.ld_v4_u32(addr + 16)
-    let x2 = std.gpu.ld_v4_u32(addr + 32)
-    let x3 = std.gpu.ld_v4_u32(addr + 48)
+    // Keep the MMA warp intact, but skip the 64-byte input load for
+    // each unused column of the eight-column fragment.
+    let zero = (0u32,0u32,0u32,0u32)
+    let x0 = if g < count { std.gpu.ld_v4_u32(addr) } else { zero }
+    let x1 = if g < count { std.gpu.ld_v4_u32(addr + 16) } else { zero }
+    let x2 = if g < count { std.gpu.ld_v4_u32(addr + 32) } else { zero }
+    let x3 = if g < count { std.gpu.ld_v4_u32(addr + 48) } else { zero }
     let d: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
     if nv4 {
         let q = std.gpu.ld_v4_u32(w + a * 16)
@@ -218,41 +224,54 @@ pub fn down8_single(x: u64, ids: std.gpu.Ptr<u32>, slots: std.gpu.Ptr<u32>,
     expert(x, ids, slots, w, scales, factors, out, false, false, true)
 }
 
-// Combine the eight selected experts, then update the four-tap
-// convolution in order, including speculative rollback history.
-@kernel("blood_sum_conv", max_threads: 64)
+// One warp per speculative row, 32 channels per block. Reduce experts
+// in slot order, then stage the three incoming taps followed by each
+// BF16-rounded result. Every row reads its own four-tap window after
+// the barrier. Only the last warp updates the live convolution state.
+@kernel("blood_sum_conv", max_threads: 256)
 pub fn sum_conv(tmp: std.gpu.Ptr<u16>, rows: u32, weights: std.gpu.Ptr<f32>, filter: u64,
                 state: std.gpu.Ptr<f32>, record: u32, out: std.gpu.Ptr<f32>) {
-    let c = std.gpu.global_id_x().to_u64()
-    let a = state[c]
-    let b = state[2304 + c]
-    let d = state[4608 + c]
-    if record != 0 {
-        state[6912 + c] = a
-        state[9216 + c] = b
-        state[11520 + c] = d
+    let t = std.gpu.tid_x()
+    let r = t >> 5
+    let lane = t & 31
+    let c = (std.gpu.bid_x()*32+lane).to_u64()
+    let sm = std.gpu.smem_base() + lane*4
+    let m = r.to_u64()
+    let sum: f32 = 0.0
+    for k in 0u64..8u64 {
+        let mk = m * 8 + k
+        let v = std.f32.from_bits(tmp[mk * 2304 + c].to_u32() << 16)
+        sum = std.gpu.fma_f32(weights[mk], v, sum)
     }
+    let n = std.gpu.round_bf16(sum)
     let tap = std.gpu.ld_v4_f32(filter + c * 16)
-    let m = 0u64
-    while m < rows.to_u64() {
-        let sum: f32 = 0.0
-        for k in 0u64..8u64 {
-            let mk = m * 8 + k
-            let v = std.f32.from_bits(tmp[mk * 2304 + c].to_u32() << 16)
-            sum = std.gpu.fma_f32(weights[mk], v, sum)
+    if r == 0 {
+        let a = state[c]
+        let b = state[2304+c]
+        let d = state[4608+c]
+        std.gpu.st_s_f32(sm,a)
+        std.gpu.st_s_f32(sm+128,b)
+        std.gpu.st_s_f32(sm+256,d)
+        if record != 0 {
+            state[6912+c] = a
+            state[9216+c] = b
+            state[11520+c] = d
         }
-        let n = std.gpu.round_bf16(sum)
-        let q = std.gpu.fma_f32(tap.0, a, tap.1 * b)
-        let h = std.gpu.fma_f32(tap.2, d, q)
-        let cv = std.gpu.fma_f32(tap.3, n, h)
-        out[m * 2304 + c] = (cv + n) * 0.44721359549995793
-        if record != 0 { state[(6 + m) * 2304 + c] = n }
-        a = b
-        b = d
-        d = n
-        m += 1
     }
-    state[c] = a
-    state[2304 + c] = b
-    state[4608 + c] = d
+    let p = sm + r*128
+    std.gpu.st_s_f32(p+384,n)
+    if record != 0 { state[(6+m)*2304+c] = n }
+    std.gpu.sync()
+    let a = std.gpu.ld_s_f32(p)
+    let b = std.gpu.ld_s_f32(p+128)
+    let d = std.gpu.ld_s_f32(p+256)
+    let u = std.gpu.fma_f32(tap.0, a, tap.1 * b)
+    let h = std.gpu.fma_f32(tap.2, d, u)
+    let cv = std.gpu.fma_f32(tap.3, n, h)
+    out[m * 2304 + c] = (cv + n) * 0.44721359549995793
+    if r+1 == rows {
+        state[c] = b
+        state[2304+c] = d
+        state[4608+c] = n
+    }
 }

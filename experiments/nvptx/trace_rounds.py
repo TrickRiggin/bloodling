@@ -19,7 +19,7 @@ from pathlib import Path
 from benchmark import BIN, HERE, LANES, ROOT, TESTS, run
 
 
-def instrument(path):
+def instrument(path, experts=False):
     # Keep both models and both dispatch implementations intact. Record the
     # decisions before truncation, then each token actually delivered to the
     # text decoder (which includes hidden reasoning and terminal tokens).
@@ -52,10 +52,14 @@ rounds_log.push("/")""",
         "let mean_acc = if rounds",
         r'std.sys.Stdio.write_out("ids $req_seq $ids_log $rounds_log\n")?',
     )
+    if experts:
+        from trace_experts import instrument_routes
+
+        instrument_routes(path.parent, before)
     path.write_text(code)
 
 
-def build(tmp, cuda):
+def build(tmp, cuda, experts=False):
     folder = tmp / ("cuda-control" if cuda else "blood-control")
     if cuda:
         folder.mkdir()
@@ -73,7 +77,7 @@ def build(tmp, cuda):
             "--release",
             "--gpu-arch=sm_120a",
         ]
-    instrument(folder / "server.blood")
+    instrument(folder / "server.blood", experts and not cuda)
     subprocess.run([*command, "-o", "./bloodling_bin"], cwd=folder, check=True)
     return folder
 
@@ -121,7 +125,9 @@ def token_rows(path, baseline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="Parent directory of the completed http suite")
-    out = parser.parse_args().run.resolve()
+    parser.add_argument("--experts", action="store_true", help="Record and analyze final-pass expert routes")
+    args = parser.parse_args()
+    out = args.run.resolve()
     baseline = [json.loads(r) for r in (out / "http/0A.jsonl").read_text().splitlines()]
     report = out / "rounds"
     report.mkdir()
@@ -130,7 +136,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=report) as tmp:
         reference = None
         for cuda, label in ((True, "cuda"), (False, "blood")):
-            root = build(Path(tmp), cuda)
+            root = build(Path(tmp), cuda, args.experts)
             path = report / f"{label}.jsonl"
             run(
                 [
@@ -164,7 +170,13 @@ def main():
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
     (report / "trace.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(result)
+    print(result, flush=True)
+    if args.experts:
+        from trace_experts import analyze
+
+        routes = analyze(report / "blood.log", baseline, traced)
+        (report / "experts.json").write_text(json.dumps(routes, indent=2) + "\n")
+        print(routes)
 
 
 if __name__ == "__main__":

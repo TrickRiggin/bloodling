@@ -177,36 +177,74 @@ pub fn prepare_query(p: std.gpu.Ptr<f32>, cols: u32, full: u32, qs: std.gpu.Ptr<
     }
 }
 
+// A warp visits every fourth position. Each KV row holds 256 packed words.
+@device
+priv fn kv_group(data: std.gpu.Ptr<u64>, j: u32, head: u64) -> (u64,u64,u64,u64) {
+    let i = j.to_u64() * 256 + head
+    (data[i], data[i+1024], data[i+2048], data[i+3072])
+}
+
 // Eight disjoint key ranges per query head. Preserve the order of
 // the four warp accumulators inside each range, including ring holes.
+@kernel("blood_split_ahead", max_threads: 128)
+pub fn ahead_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
+              v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
+              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
+    split_attention(q, rel, k, v, tags, capacity, 1, pos, parts, sums, true)
+}
+
 @kernel("blood_split_full", max_threads: 128)
 pub fn full_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
               v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
               pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
-    split_attention(q, rel, k, v, tags, capacity, 1, pos, parts, sums)
+    split_attention(q, rel, k, v, tags, capacity, 1, pos, parts, sums, false)
 }
 
 @kernel("blood_split_ring", max_threads: 128)
 pub fn ring_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
               v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
               pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
-    split_attention(q, rel, k, v, tags, capacity, 0, pos, parts, sums)
+    split_attention(q, rel, k, v, tags, capacity, 0, pos, parts, sums, false)
+}
+
+@device
+priv fn full_step(qv: (f32,f32,f32,f32), keys: (u64,u64,u64,u64), vals: (u64,u64,u64,u64),
+                  rel: std.gpu.Ptr<f32>, query: u64, now: u32, j: u32,
+                  prior: (f32,f32,f32,f32,f32,f32)) -> (f32,f32,f32,f32,f32,f32) {
+    let d0 = now - j
+    let b0 = if d0 < 1024 { rel[query * 1024 + d0.to_u64()] } else { 0.0f32 }
+    let d1 = now - j - 4
+    let b1 = if d1 < 1024 { rel[query * 1024 + d1.to_u64()] } else { 0.0f32 }
+    let d2 = now - j - 8
+    let b2 = if d2 < 1024 { rel[query * 1024 + d2.to_u64()] } else { 0.0f32 }
+    let d3 = now - j - 12
+    let b3 = if d3 < 1024 { rel[query * 1024 + d3.to_u64()] } else { 0.0f32 }
+    let dot0 = score(qv, keys.0) + b0
+    let dot1 = score(qv, keys.1) + b1
+    let dot2 = score(qv, keys.2) + b2
+    let dot3 = score(qv, keys.3) + b3
+    let acc = extend(prior, dot0, vals.0)
+    acc = extend(acc, dot1, vals.1)
+    acc = extend(acc, dot2, vals.2)
+    extend(acc, dot3, vals.3)
 }
 
 @device
 priv fn split_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.Ptr<u64>,
               v: std.gpu.Ptr<u64>, tags: std.gpu.Ptr<u64>, capacity: u32, full: u32,
-              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>) {
+              pos: std.gpu.Ptr<u64>, parts: std.gpu.Ptr<f32>, sums: std.gpu.Ptr<f32>, ahead: bool) {
     let t = std.gpu.tid_x()
     let warp = t >> 5
     let lane = t & 31
-    let m = (std.gpu.bid_x() >> 3).to_u64()
-    let s = (std.gpu.bid_x() & 7).to_u64()
-    let h = std.gpu.bid_y().to_u64()
-    let query = m * 24 + h
-    let offset = query * 8 + s
-    let now = pos[0] + m
-    let n = if full != 0 || now < capacity.to_u64() { now + 1 } else { capacity.to_u64() }
+    let m = std.gpu.bid_x() >> 3
+    let s = std.gpu.bid_x() & 7
+    let h = std.gpu.bid_y()
+    let query = (m * 24 + h).to_u64()
+    let offset = query * 8 + s.to_u64()
+    // The host uses a signed 32-bit context length. Count positions in
+    // u32 while leaving KV addresses and rollback tags at full width.
+    let now = pos[0].to_u32() + m
+    let n = if full != 0 || now < capacity { now + 1 } else { capacity }
     let span = (n + 7) >> 3
     let first = span * s
     let end = if first + span < n { first + span } else { n }
@@ -220,40 +258,28 @@ priv fn split_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.P
     }
     let iq = query * 128 + lane.to_u64() * 4
     let qv = (q[iq], q[iq + 1], q[iq + 2], q[iq + 3])
-    let head = (h / 3) * 32 + lane.to_u64()
+    let head = ((h / 3) * 32 + lane).to_u64()
     let acc = (-1.0e38f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-    let j = first + warp.to_u64()
+    let j = first + warp
     if full != 0 {
-        while j + 12 < end {
-            let i0 = (j + 0) * 256 + head
-            let k0 = k[i0]
-            let v0 = v[i0]
-            let i1 = (j + 4) * 256 + head
-            let k1 = k[i1]
-            let v1 = v[i1]
-            let i2 = (j + 8) * 256 + head
-            let k2 = k[i2]
-            let v2 = v[i2]
-            let i3 = (j + 12) * 256 + head
-            let k3 = k[i3]
-            let v3 = v[i3]
-            let d0 = now - j - 0
-            let b0 = if d0 < 1024 { rel[query * 1024 + d0] } else { 0.0f32 }
-            let d1 = now - j - 4
-            let b1 = if d1 < 1024 { rel[query * 1024 + d1] } else { 0.0f32 }
-            let d2 = now - j - 8
-            let b2 = if d2 < 1024 { rel[query * 1024 + d2] } else { 0.0f32 }
-            let d3 = now - j - 12
-            let b3 = if d3 < 1024 { rel[query * 1024 + d3] } else { 0.0f32 }
-            let dot0 = score(qv, k0) + b0
-            let dot1 = score(qv, k1) + b1
-            let dot2 = score(qv, k2) + b2
-            let dot3 = score(qv, k3) + b3
-            acc = extend(acc, dot0, v0)
-            acc = extend(acc, dot1, v1)
-            acc = extend(acc, dot2, v2)
-            acc = extend(acc, dot3, v3)
+        if ahead && j + 12 < end {
+            // Carry one group of keys across iterations so these loads can
+            // overlap the current scores. Stop before the last complete group.
+            let keys = kv_group(k,j,head)
+            while j + 28 < end {
+                let vals = kv_group(v,j,head)
+                let next = kv_group(k,j+16,head)
+                acc = full_step(qv,keys,vals,rel,query,now,j,acc)
+                keys = next
+                j += 16
+            }
+            acc = full_step(qv,keys,kv_group(v,j,head),rel,query,now,j,acc)
             j += 16
+        } else {
+            while j + 12 < end {
+                acc = full_step(qv,kv_group(k,j,head),kv_group(v,j,head),rel,query,now,j,acc)
+                j += 16
+            }
         }
     } else {
         // A sliding window holds up to 2,048 entries, hence at most
@@ -261,38 +287,38 @@ priv fn split_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.P
         let shared = std.gpu.smem_base()
         for off in 0u32..2u32 {
             let r = t + off * 128
-            if first + r.to_u64() < end {
-                let kp = tags[first + r.to_u64()]
-                let valid = kp <= now && now - kp < 1024
-                let bias = if valid { rel[query * 1024 + now - kp] } else { 0.0f32 }
+            if first + r < end {
+                let kp = tags[(first + r).to_u64()]
+                let valid = kp <= now.to_u64() && now.to_u64() - kp < 1024
+                let bias = if valid { rel[query * 1024 + now.to_u64() - kp] } else { 0.0f32 }
                 std.gpu.st_s_u32(shared + r*8, if valid { 1u32 } else { 0u32 })
                 std.gpu.st_s_f32(shared + r*8 + 4, bias)
             }
         }
         std.gpu.sync()
         while j + 12 < end {
-            let a0 = shared + (j-first).to_u32()*8 + 0
+            let a0 = shared + (j-first)*8
             let load0 = std.gpu.ld_s_u32(a0) != 0
             let b0 = std.gpu.ld_s_f32(a0 + 4)
-            let a1 = shared + (j-first).to_u32()*8 + 32
+            let a1 = shared + (j-first)*8 + 32
             let load1 = std.gpu.ld_s_u32(a1) != 0
             let b1 = std.gpu.ld_s_f32(a1 + 4)
-            let a2 = shared + (j-first).to_u32()*8 + 64
+            let a2 = shared + (j-first)*8 + 64
             let load2 = std.gpu.ld_s_u32(a2) != 0
             let b2 = std.gpu.ld_s_f32(a2 + 4)
-            let a3 = shared + (j-first).to_u32()*8 + 96
+            let a3 = shared + (j-first)*8 + 96
             let load3 = std.gpu.ld_s_u32(a3) != 0
             let b3 = std.gpu.ld_s_f32(a3 + 4)
-            let i0 = (j + 0) * 256 + head
+            let i0 = j.to_u64() * 256 + head
             let k0 = if load0 { k[i0] } else { 0u64 }
             let v0 = if load0 { v[i0] } else { 0u64 }
-            let i1 = (j + 4) * 256 + head
+            let i1 = (j + 4).to_u64() * 256 + head
             let k1 = if load1 { k[i1] } else { 0u64 }
             let v1 = if load1 { v[i1] } else { 0u64 }
-            let i2 = (j + 8) * 256 + head
+            let i2 = (j + 8).to_u64() * 256 + head
             let k2 = if load2 { k[i2] } else { 0u64 }
             let v2 = if load2 { v[i2] } else { 0u64 }
-            let i3 = (j + 12) * 256 + head
+            let i3 = (j + 12).to_u64() * 256 + head
             let k3 = if load3 { k[i3] } else { 0u64 }
             let v3 = if load3 { v[i3] } else { 0u64 }
             let dot0 = if load0 { score(qv, k0) + b0 } else { 0.0f32 }
@@ -308,10 +334,10 @@ priv fn split_attention(q: std.gpu.Ptr<f32>, rel: std.gpu.Ptr<f32>, k: std.gpu.P
         std.gpu.sync()
     }
     while j < end {
-        let kp = if full != 0 { j } else { tags[j] }
-        if full != 0 || (kp <= now && now - kp < 1024) {
-            let i = j * 256 + head
-            let bias = if now - kp < 1024 { rel[query * 1024 + now - kp] } else { 0.0f32 }
+        let kp = if full != 0 { j.to_u64() } else { tags[j.to_u64()] }
+        if full != 0 || (kp <= now.to_u64() && now.to_u64() - kp < 1024) {
+            let i = j.to_u64() * 256 + head
+            let bias = if now.to_u64() - kp < 1024 { rel[query * 1024 + now.to_u64() - kp] } else { 0.0f32 }
             let key = k[i]
             let value = v[i]
             acc = extend(acc, score(qv, key) + bias, value)

@@ -13,7 +13,7 @@ static void attn_test() {
     launch(blood.kernel("blood_tau_test"), 256, 256, 0, factors.addr());
     check(bl_sync());
     verify("tau", factor, factors.checked(factors.n));
-    constexpr int cap = 9216, taps = 14 * 1024;
+    constexpr int cap = 32768 + 8, taps = 14 * 1024;
     Buffer<float> p(8664 * 8), qs(3072), rs(384), rel(16384), wk(4096), wv(4096);
     Buffer<float> ks(taps), vs(taps);
     Buffer<uint16_t> k(cap * 1024), v(cap * 1024), out(3072 * 8);
@@ -29,8 +29,11 @@ static void attn_test() {
     normal(vs);
     auto k_old = ks.read(taps), v_old = vs.read(taps);
     for (int full : {0, 1})
-        for (int base : {0, 1, 7, 31, 123, 1023, 1024, 2045, 2048, 8191, 8905}) {
-            int cols = full ? 8664 : 8600, rows = full ? cap : 2048;
+        // Eight splits, four warps per split. Exercise the prologue, last
+        // complete four-key group, lookahead and scalar tail across widths.
+        for (int base : {0, 1, 7, 31, 95, 96, 123, 127, 128, 223, 224, 255, 256,
+                         1023, 1024, 2045, 2048, 8191, 8905, 32768}) {
+            int cols = full ? 8664 : 8600, rows = full ? max(9216, base + 8) : 2048;
             k.protect(rows * 1024);
             v.protect(rows * 1024);
             pos.write({uint64_t(base)});
@@ -107,7 +110,8 @@ static void attn_test() {
                         verify("attention", ref_o, cur_o);
                     }
                 }
-                if (rounds && (m == 1 || m == 4 || m == 8) && (base == 123 || base == 2048 || base == 8905))
+                if (rounds && ((full && base == 32768) ||
+                               ((m == 1 || m == 4 || m == 8) && (base == 123 || base == 2048 || base == 8905))))
                     bench(full ? "full" : "ring", m, base, cases, 8, 8);
             }
         }

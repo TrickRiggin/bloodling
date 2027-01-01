@@ -47,9 +47,16 @@ static void moe_test() {
         fill(sa, true);
         fill(sb, true);
         uint64_t fa = fmt ? 0 : factor_a.addr(), fb = fmt ? 0 : factor_b.addr();
-        for (int pattern = 0; pattern < 6; pattern++) {
+        for (int pattern = 0; pattern < 7; pattern++) {
+            // The last fixture models the observed number of distinct experts
+            // at each verification width. Preserve the original RNG sequence.
+            bool shared = pattern == 6;
             for (size_t i = 0; i < x.n; i++) {
                 auto &v = inputs[i];
+                if (shared) {
+                    v = uint16_t(((i & 1) << 15) | (0x3c00 + (i * 257) % 1024));
+                    continue;
+                }
                 v = uint16_t((rng() & 0x8000) | (0x3c00 + (rng() % 1024)));
                 if (pattern == 3)
                     v = uint16_t(rng() & 0x807f);
@@ -62,10 +69,20 @@ static void moe_test() {
             vector<int> choices(E);
             iota(choices.begin(), choices.end(), 0);
             for (int r = 0; r < 8; r++) {
-                shuffle(choices.begin(), choices.end(), rng);
+                if (!shared)
+                    shuffle(choices.begin(), choices.end(), rng);
                 for (int k = 0; k < 8; k++) {
                     int j = r * 8 + k;
-                    routes[j] = pattern == 1 ? 127 - k : pattern == 2 ? 127 - j : choices[k];
+                    if (shared) {
+                        // Add fresh experts and reuse the rest from earlier
+                        // rows. Spread the IDs across the expert table.
+                        constexpr int active[] = {0, 8, 12, 16, 19, 22, 25, 27, 30};
+                        int added = active[r + 1] - active[r];
+                        int id = k < added ? active[r] + k : k - added;
+                        routes[j] = (37 * id + 7) % E;
+                    } else {
+                        routes[j] = pattern == 1 ? 127 - k : pattern == 2 ? 127 - j : choices[k];
+                    }
                 }
             }
             idx.write(routes);
@@ -114,11 +131,14 @@ static void moe_test() {
                             verify("output", o, ov);
                         }
                     }
-                    if (rounds && record && (pattern == 0 || ((pattern == 1 || pattern == 2) && m == 8))) {
+                    if (rounds && record && (pattern == 0 || (shared && m > 1) ||
+                                             ((pattern == 1 || pattern == 2) && m == 8))) {
                         int unique = 0;
                         for (int i = 0; i < E; i++)
                             unique += count(routes.begin(), routes.begin() + m * 8, i) > 0;
-                        bench(fmt ? "mxfp8" : "nvfp4", m, unique, cases, 8, 4);
+                        const char *op = shared ? (fmt ? "mxfp8_shared" : "nvfp4_shared")
+                                                : (fmt ? "mxfp8" : "nvfp4");
+                        bench(op, m, unique, cases, 8, 4);
                     }
                 }
         }

@@ -1,8 +1,10 @@
 # Blood GPU vs. the Bloodling CUDA release
 
+This is the [original 86-kernel build](https://github.com/TrickRiggin/bloodling/tree/766bae5ad15b85ee71515ea6d803519c52a8dd9a/experiments/nvptx) shown in the README banner. See [the follow-up measurements](tuning.md) for the current server.
+
 **The all-Blood server finished the same 50 requests in 39.48 seconds, down from 41.56 seconds with our CUDA C++ kernels.** That is 5.0% less time per pass. The slowest Blood pass finished before the fastest CUDA pass. Every response matched.
 
-[Reproduce the experiment](README.md) · [All 50 requests and 144 kernel shapes](measurements.md) · [CUDA reference](https://github.com/TrickRiggin/bloodling/tree/d1ba1e0bd685222bf896cb4d97f510b86de09d89)
+[Reproduce the experiment](https://github.com/TrickRiggin/bloodling/blob/766bae5ad15b85ee71515ea6d803519c52a8dd9a/experiments/nvptx/README.md#reproduce-the-comparison) · [All 50 requests and 144 kernel shapes](measurements.md) · [CUDA reference](https://github.com/TrickRiggin/bloodling/tree/d1ba1e0bd685222bf896cb4d97f510b86de09d89)
 
 December 31, 2026 · one RTX 5090, 32 GB · WSL2 · Inkling 2 Mini 26.4B and DFlash2 · 65,536 context · FP8 dense, native NVFP4 and MXFP8 experts · one client
 

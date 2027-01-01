@@ -1,6 +1,6 @@
 # Bloodling with Blood GPU kernels
 
-This is the opt-in FP8 server for Inkling 2 Mini and DFlash2. It runs the tokenizer, HTTP server, scheduler, checkpoint loader and all 86 GPU kernels in Blood. The default [Bloodling build](../../README.md#build-and-run) still uses the handwritten CUDA library. [See the paired RTX 5090 measurements](results.md).
+This is the opt-in FP8 server for Inkling 2 Mini and DFlash2. It runs the tokenizer, HTTP server, scheduler, checkpoint loader and all 87 GPU kernels in Blood. The default [Bloodling build](../../README.md#build-and-run) still uses the handwritten CUDA library. See the [latest RTX 5090 measurements](tuning.md) and the [original 86-kernel comparison](results.md).
 
 ## What “all Blood” means
 
@@ -66,7 +66,7 @@ python3 experiments/nvptx/benchmark.py http    "$out/http"
 python3 experiments/nvptx/benchmark.py cache   "$out/cache"
 python3 experiments/nvptx/benchmark.py prefill "$out/prefill"
 python3 experiments/nvptx/benchmark.py decode  "$out/decode"
-python3 experiments/nvptx/trace_rounds.py "$out"
+python3 experiments/nvptx/trace_rounds.py "$out" --experts
 python3 experiments/nvptx/same_host.py "$out"
 python3 experiments/nvptx/summarize.py "$out"
 ```
@@ -76,13 +76,13 @@ python3 experiments/nvptx/summarize.py "$out"
 | `check-kernels.sh` | 16 groups of deterministic comparisons against the CUDA library or independent controls. Guard bytes surround allocations. Distinct output fills catch unwritten values. The harness checks whole buffers in memory, compares the saved byte streams again with `cmp` and subjects a packed sample from each group to the [planted-fault gate](../../tests/kernel_gate.py). Use zero rounds for correctness only. |
 | `audit` | All 200,058 FP32 scores after 42 prompt lengths, also after every position in a separate single-token replay. Rejects nonfinite values and compares bytes. The maximum-length vocabulary goes through the full independent gate. Checks proposed and verified tokens, chosen widths, prefix reuse and final token IDs. Dumps are excluded from timing. |
 | `http` | Eight fresh server processes in A B B A / B A A B order. A is the normal release. B is the experimental binary. The [existing HTTP client](../../tests/bench_server.py) sends 50 requests per process. Requires identical request hashes, output and reasoning hashes, token counts, finish reasons and cached counts throughout. |
-| [trace_rounds.py](trace_rounds.py) | Additional untimed replay with two temporary instrumented copies. Compares every raw output token, all seven proposed tokens per round, accepted counts and bonus IDs, and checks the responses against the normal HTTP run. Only use synthetic test inputs. The trace files include token IDs. |
+| [trace_rounds.py](trace_rounds.py) | Additional untimed replay with two temporary instrumented copies. Compares every raw output token, all seven proposed tokens per round, accepted counts and bonus IDs, and checks the responses against the normal HTTP run. Add `--experts` to audit the final expert selections and [replay the predictors](trace_experts.py). Use synthetic test inputs. The trace files include token IDs and, with the flag, expert IDs. |
 | [same_host.py](same_host.py) | Extra A B B A comparison with both CPU executables built by the same experimental compiler. Reuses the exact CUDA library in a private directory. Compares every result against the normal HTTP test. |
 | `cache` | Runs the [long prefix test](../../tests/test_prefix_cache.py) with uncached CUDA as the reference and cached Blood as the candidate. Includes edits, session switches, a wrapped ring, long generation, a non-streaming repeat and a bad request. |
 | `prefill` | Synchronized time from prompt submission through the first prediction, with the drafter loaded. Eleven lengths, eight fresh processes, a warm-up sweep and two timed sweeps per process. Reports tokens divided by median elapsed time. |
 | `decode` | Matched host loops over five prompts, with single-token ingestion, chunked ingestion followed by target-only decoding, fixed DFlash2 or adaptive DFlash2. A separate six-request sequence exercises reuse. A B B A order, one warm-up and three measured rounds per process. |
 
-Pass `--json` to [summarize.py](summarize.py) for individual request statistics and per-kernel medians.
+Pass `--json` to [summarize.py](summarize.py) for individual request statistics and per-kernel medians. The expert replay has [CPU-only tests](test_trace_experts.py) for malformed records and prediction order. Run `python3 -B experiments/nvptx/test_trace_experts.py` from the repository root.
 
 Each build prints the directory containing the staged Blood source, device LLVM IR, PTX and assembler logs. The build fails if the device IR contains inline assembly or the candidate links the release CUDA library. The static dependency list cannot show libraries opened at runtime.
 

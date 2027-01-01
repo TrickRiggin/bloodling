@@ -56,7 +56,7 @@ struct Prompt {
                  uint64_t cw, uint64_t s, uint64_t act, uint64_t y, uint64_t cursor) {
         int buckets = 128 + m * 8 / (m <= 256 ? 32 : 64);
         launch(groups, 1, 256, 528, idx, m, slots);
-        const int shared = m <= 256 ? 26368 : 18688;
+        constexpr int shared = 26368; // Either route can use the 32-row tile.
         if (m <= 256)
             fmt += 2;
         grid(up[fmt], 36, buckets, 256, shared, x, slots, wa, sa, fa, act);

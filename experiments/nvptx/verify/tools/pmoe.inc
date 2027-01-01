@@ -48,25 +48,28 @@ static void pmoe_test() {
         fill(sa, true);
         fill(sb, true);
         uint64_t fa = fmt ? 0 : factor_a.addr(), fb = fmt ? 0 : factor_b.addr();
-        for (int pattern = 0; pattern < 3; pattern++) {
-            for (size_t i = 0; i < x.n; i++) {
-                auto &v = inputs[i];
-                v = uint16_t((rng() & 0x8000) | (0x3c00 + (rng() % 1024)));
-                if (pattern == 3)
-                    v = uint16_t(rng() & 0x807f);
-                if (pattern == 4)
-                    v = uint16_t(rng());
-                if (pattern == 5)
-                    v = (i % 3 ? 0x7f7f : 0xff7f);
-            }
+        for (int pattern = 0; pattern < 4; pattern++) {
+            // Keep the first three fixtures and their PRNG stream unchanged.
+            // The last one reuses finite inputs with deterministic routing.
+            if (pattern != 3)
+                for (auto &v : inputs)
+                    v = uint16_t((rng() & 0x8000) | (0x3c00 + (rng() % 1024)));
             x.write(inputs);
             vector<int> choices(E);
             iota(choices.begin(), choices.end(), 0);
             for (int r = 0; r < 1024; r++) {
-                shuffle(choices.begin(), choices.end(), rng);
+                if (pattern != 3)
+                    shuffle(choices.begin(), choices.end(), rng);
                 for (int k = 0; k < 8; k++) {
                     int j = r * 8 + k;
-                    routes[j] = pattern == 1 ? 127 - k : pattern == 2 ? 127 - (j % 128) : choices[k];
+                    if (pattern == 3) {
+                        // Both sides of the 32-row dispatch and 64-row split,
+                        // including a 32/33-row tail after a full tile.
+                        constexpr int visits[] = {31, 32, 33, 63, 64, 65, 96, 97};
+                        routes[j] = r < visits[k] ? k : 8 + j % (E - 8);
+                    } else {
+                        routes[j] = pattern == 1 ? 127 - k : pattern == 2 ? 127 - (j % 128) : choices[k];
+                    }
                 }
             }
             idx.write(routes);

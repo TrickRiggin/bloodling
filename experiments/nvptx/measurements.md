@@ -1,6 +1,6 @@
 # RTX 5090 measurements, December 31, 2026
 
-[Results and interpretation](results.md) · [Reproduce the run](README.md#reproduce-the-comparison)
+[Original 86-kernel results](results.md) · [Reproduce that run](https://github.com/TrickRiggin/bloodling/blob/766bae5ad15b85ee71515ea6d803519c52a8dd9a/experiments/nvptx/README.md#reproduce-the-comparison) · [Newer measurements](tuning.md)
 
 ## All 50 requests
 

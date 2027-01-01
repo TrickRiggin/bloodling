@@ -28,8 +28,8 @@ struct Experts {
             fmt += 2;
         else
             launch(group, m, 256, 0, idx, m, slots);
-        launch(up[fmt], m * 8 * 144, 576, 18 * 512, x, idx, slots, wa, sa, fa, act);
-        launch(down[fmt], m * 8 * 144, 288, 9 * 512, act, idx, slots, wb, sb, fb, tmp);
-        launch(reduce, 36, 64, 0, tmp, m, wts, conv, state, bl::g_spec_record, out);
+        grid(up[fmt], m * 8, 144, 576, 18 * 512, x, idx, slots, wa, sa, fa, act);
+        grid(down[fmt], m * 8, 144, 288, 9 * 512, act, idx, slots, wb, sb, fb, tmp);
+        launch(reduce, 72, 32 * m, 128 * (m + 3), tmp, m, wts, conv, state, bl::g_spec_record, out);
     }
 };

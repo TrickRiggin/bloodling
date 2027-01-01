@@ -207,6 +207,13 @@ def main():
                         assert row["cached"] == 0, row
                     assert "ALDER-8841" in text["content"], (name, text["content"])
                 print(json.dumps(dict(run=run, lane=lane, name=name, **row)), flush=True)
+        # The single-client server writes diagnostics after sending [DONE].
+        # Let it finish the final request before terminating it, or a large
+        # verification trace can be truncated. This exchange is untimed.
+        with urllib.request.urlopen(url + "/health", timeout=180) as response:
+            health = json.load(response)
+        if health["status"] != "ok" or health["max_ctx"] != args.ctx:
+            raise RuntimeError(f"Unexpected health after the final request: {health}")
 
 
 if __name__ == "__main__":
